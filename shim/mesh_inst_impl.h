@@ -13,8 +13,12 @@
  *          effect at +0x14 (+0x2559854..a40)
  *   +0xf8..+0x120 texture overrides, +0x128 their first slot (+0x2559a44)
  *
- * Ships share a group only if all of it except the matrix is equal, so what the
- * engine sets up for the representative is right for every instance.
+ * The consumer copies the record's matrix to c0..c3 unchanged, +0x48 to c4 and
+ * the custom bytes to c5.. (UNIFORM1[5..] in the ship shaders: UV animation and
+ * bloom, PrimaryColor, ShipVars, ...). Ships share a group only if all of it
+ * except the matrix is equal byte for byte, so what the engine sets up for the
+ * representative is right for every instance: same empire colour and damage
+ * state group together, anything else gets its own group.
  */
 #define OBJ_EXTRA 0x48
 #define OBJ_CUSTOM_SIZE 0xb8
@@ -23,13 +27,15 @@
 #define SETTINGS_STRIDE 0x38
 #define INST_MAX_SUB 16
 #define INST_MAX_CUSTOM 1024
-#define INST_MAX_GROUPS 512
+#define INST_MAX_GROUPS 4096
+#define INST_BASE_SLOTS (2 * BS_MESH_MAX_RECS)
+#define INST_REGS 10                    /* c4..c13 */
 
 typedef struct {
     const uint8_t *obj, *custom, *settings;
     int32_t level, custom_size;
     uint32_t subs;
-    uint64_t hash;
+    uint64_t base, hash;            /* without and with the per-ship constants */
 } inst_key;
 
 static const uint8_t SETTING_FIELDS[] = { 0x0, 0x4, 0x8, 0xc, 0x14 };
@@ -49,7 +55,6 @@ static bool inst_key_of(const bs_mesh_rec *r, inst_key *k) {
     uintptr_t geom;
     if (!record_geometry(r, &geom, &k->subs) || k->subs > INST_MAX_SUB) return false;
     const uintptr_t obj = (uintptr_t)r->object;
-    if (*(const uint8_t *)(obj + OBJ_FLAGS) || ptr_at(obj + OBJ_ANIM)) return false;
     k->obj = (const uint8_t *)obj;
     k->level = r->level;
     k->custom = (const uint8_t *)ptr_at(obj + OBJ_CUSTOM);
@@ -69,14 +74,14 @@ static bool inst_key_of(const bs_mesh_rec *r, inst_key *k) {
     uint64_t h = 0xcbf29ce484222325ull;
     h = mix(h, k->obj + OBJ_RESOURCE, 8);
     h = mix(h, &k->level, sizeof k->level);
-    h = mix(h, k->obj + OBJ_EXTRA, 16);
     h = mix(h, k->obj + OBJ_OVERRIDES, 8 * OVERRIDE_COUNT);
     h = mix(h, k->obj + OBJ_SLOT, 4);
-    h = mix(h, k->custom, (size_t)k->custom_size);
     for (uint32_t j = 0; j < k->subs; j++)
         for (size_t f = 0; f < sizeof SETTING_FIELDS; f++)
             h = mix(h, k->settings + j * SETTINGS_STRIDE + SETTING_FIELDS[f], 4);
-    k->hash = h;
+    k->base = h;
+    h = mix(h, k->obj + OBJ_EXTRA, 16);
+    k->hash = mix(h, k->custom, (size_t)k->custom_size);
     return true;
 }
 
@@ -101,14 +106,43 @@ static struct { inst_key key; uint32_t first, count, at; } inst_groups[INST_MAX_
 static uint16_t inst_slot[2 * INST_MAX_GROUPS];   /* group + 1 */
 static uint16_t inst_gid[BS_MESH_MAX_RECS];       /* group + 1, 0 = ordinary */
 static bs_mesh_rec inst_recs[BS_MESH_MAX_RECS], inst_rest[BS_MESH_MAX_RECS];
+/* Census: records per everything-but-constants, to tell why one was left out. */
+static struct { uint64_t base; uint32_t count, rec; } inst_bases[INST_BASE_SLOTS];
+static uint32_t inst_base_of[BS_MESH_MAX_RECS];   /* slot + 1, 0 = no key */
+
+static uint32_t inst_base_add(uint64_t base, uint32_t rec) {
+    for (uint32_t s = (uint32_t)(base >> 32);; s++) {
+        s &= INST_BASE_SLOTS - 1;
+        if (!inst_bases[s].count) {
+            inst_bases[s].base = base;
+            inst_bases[s].rec = rec;
+        } else if (inst_bases[s].base != base) {
+            continue;
+        }
+        inst_bases[s].count++;
+        return s;
+    }
+}
 
 static uint32_t inst_split(const bs_mesh_rec *src, uint32_t n) {
     uint32_t groups = 0;
     memset(inst_slot, 0, sizeof inst_slot);
+    memset(inst_bases, 0, sizeof inst_bases);
     for (uint32_t i = 0; i < n; i++) {
         inst_key k;
         inst_gid[i] = 0;
-        if (!inst_key_of(&src[i], &k)) continue;
+        inst_base_of[i] = 0;
+        const uintptr_t obj = (uintptr_t)src[i].object;
+        if (plausible(obj) &&
+            (*(const uint8_t *)(obj + OBJ_FLAGS) || ptr_at(obj + OBJ_ANIM))) {
+            M.s.b3_skip_anim++;
+            continue;
+        }
+        if (!inst_key_of(&src[i], &k)) {
+            M.s.b3_skip_other++;
+            continue;
+        }
+        inst_base_of[i] = inst_base_add(k.base, i) + 1;
         for (uint32_t s = (uint32_t)(k.hash >> 32);; s++) {
             s &= 2 * INST_MAX_GROUPS - 1;
             const uint32_t g = inst_slot[s];
@@ -129,6 +163,43 @@ static uint32_t inst_split(const bs_mesh_rec *src, uint32_t n) {
     return groups;
 }
 
+/* Shader register c4 + reg of an object, zero where it has no constants. */
+static void inst_register(const inst_key *k, uint32_t reg, float v[4]) {
+    memset(v, 0, 16);
+    if (!reg) {
+        memcpy(v, k->obj + OBJ_EXTRA, 16);
+        return;
+    }
+    const size_t at = 16 * (size_t)(reg - 1);
+    if (at < (size_t)k->custom_size) {
+        const size_t left = (size_t)k->custom_size - at;
+        memcpy(v, k->custom + at, left < 16 ? left : 16);
+    }
+}
+
+/* Why does a record stay ordinary: too few like it, or only its constants? */
+static void inst_census(const bs_mesh_rec *src, uint32_t i, uint32_t min) {
+    const uint32_t b = inst_base_of[i];
+    if (!b) return;                             /* counted by inst_split */
+    if (inst_bases[b - 1].count < min) {
+        M.s.b3_skip_small++;
+        return;
+    }
+    M.s.b3_skip_custom++;
+    inst_key mine, first;
+    if (!inst_key_of(&src[i], &mine) || !inst_key_of(&src[inst_bases[b - 1].rec], &first))
+        return;
+    for (uint32_t reg = 0; reg < INST_REGS; reg++) {
+        float x[4], y[4];
+        inst_register(&mine, reg, x);
+        inst_register(&first, reg, y);
+        if (!memcmp(x, y, sizeof x)) continue;
+        if (!M.s.b3_diff[reg]++)
+            say("mesh_instance constants differ: c%u (%g,%g,%g,%g) vs (%g,%g,%g,%g)",
+                4 + reg, x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]);
+    }
+}
+
 /* Draw src[0..n). False: nothing was drawn, use another path. */
 static bool inst_render(bs_mesh_queue *q, bs_mesh_render_fn orig, void *gfx,
                         const void *cam, uint64_t layer, const bs_mesh_rec *src,
@@ -141,12 +212,16 @@ static bool inst_render(bs_mesh_queue *q, bs_mesh_render_fn orig, void *gfx,
         inst_groups[g].first = inst_groups[g].at = total;
         total += inst_groups[g].count;
     }
-    if (!total) return false;
     for (uint32_t i = 0; i < n; i++) {
         const uint32_t g = inst_gid[i];
-        if (g && inst_groups[g - 1].count >= min) inst_recs[inst_groups[g - 1].at++] = src[i];
-        else inst_rest[rest++] = src[i];
+        if (g && inst_groups[g - 1].count >= min) {
+            inst_recs[inst_groups[g - 1].at++] = src[i];
+        } else {
+            inst_census(src, i, min);
+            inst_rest[rest++] = src[i];
+        }
     }
+    if (!total) return false;
     bs_mesh_rec *const recs = q->recs;
     const int32_t count = q->count;
     for (uint32_t g = 0; g < groups; g++) {
@@ -156,6 +231,8 @@ static bool inst_render(bs_mesh_queue *q, bs_mesh_render_fn orig, void *gfx,
         *ret = batch_call(q, orig, gfx, cam, layer, &inst_recs[first], 1);
         if (bs_inst_end()) {
             M.s.b3_groups++;
+            M.s.b3_ships += m;
+            if (m > M.s.b3_max_group) M.s.b3_max_group = m;
         } else {                        /* the others still have to be drawn */
             memcpy(&inst_rest[rest], &inst_recs[first + 1],
                    (m - 1) * sizeof *inst_rest);

@@ -10,34 +10,72 @@
 
 /* ---- shader rewrite ------------------------------------------------------- */
 
-#define DEFINE_PREFIX "#define WorldMatrix mat4("
+#define DEFINE_NAME "#define WorldMatrix"
+#define DEFINE_PREFIX DEFINE_NAME " mat4("
+#define INSTANCE_DEFINE DEFINE_PREFIX "bs_inst_m0, bs_inst_m1, bs_inst_m2, bs_inst_m3)"
 #define INSTANCE_DECL \
-    "attribute vec4 bs_im0;\nattribute vec4 bs_im1;\n" \
-    "attribute vec4 bs_im2;\nattribute vec4 bs_im3;\n" \
-    DEFINE_PREFIX "bs_im0, bs_im1, bs_im2, bs_im3)"
+    "attribute vec4 bs_inst_m0;\nattribute vec4 bs_inst_m1;\n" \
+    "attribute vec4 bs_inst_m2;\nattribute vec4 bs_inst_m3;\n"
 
 static bool word_char(char c) { return isalnum((unsigned char)c) || c == '_'; }
 
-/* Does `name` appear as a word outside comments and outside the line `skip`? */
-static bool uses_word(const char *src, const char *name, const char *skip) {
+/* gfx_glsl_builder emits one define per constant buffer layout, so a shader
+ * holds many identical copies of this line. */
+static bool define_line(const char *src, const char *p) {
+    return (p == src || p[-1] == '\n') && !strncmp(p, DEFINE_NAME, sizeof DEFINE_NAME - 1) &&
+           !word_char(p[sizeof DEFINE_NAME - 1]);
+}
+
+static size_t line_len(const char *p) { return strcspn(p, "\r\n"); }
+
+/* Is the word `name` here? With layout columns: only as `name[column]`. */
+static bool match(const char *src, const char *p, const char *name,
+                  const bs_inst_layout *columns) {
     const size_t len = strlen(name);
+    if (strncmp(p, name, len) || word_char(p[len]) || (p != src && word_char(p[-1])))
+        return false;
+    if (!columns) return true;
+    if (p[len] != '[') return false;
+    char *end;
+    const long v = strtol(p + len + 1, &end, 10);
+    if (end == p + len + 1 || *end != ']') return false;    /* e.g. [8 + nIndex] */
+    for (int i = 0; i < 4; i++)
+        if (v == columns->column[i]) return true;
+    return false;
+}
+
+/* Does `name` appear outside comments and outside the WorldMatrix defines? */
+static bool uses_word(const char *src, const char *name, const bs_inst_layout *columns) {
     const char *p = src;
     while (*p) {
         if (p[0] == '/' && p[1] == '/') {
-            while (*p && *p != '\n') p++;
+            p += line_len(p);
         } else if (p[0] == '/' && p[1] == '*') {
             const char *e = strstr(p + 2, "*/");
             p = e ? e + 2 : p + strlen(p);
-        } else if (p == skip) {
-            while (*p && *p != '\n') p++;
-        } else if (!strncmp(p, name, len) && !word_char(p[len]) &&
-                   (p == src || !word_char(p[-1]))) {
+        } else if (define_line(src, p)) {
+            p += line_len(p);
+        } else if (match(src, p, name, columns)) {
             return true;
         } else {
             p++;
         }
     }
     return false;
+}
+
+/* The first define at or after p, else NULL. */
+static const char *next_define(const char *src, const char *p) {
+    while ((p = strstr(p, DEFINE_NAME)) && !define_line(src, p)) p++;
+    return p;
+}
+
+/* Every define in src is the same line as `first`. */
+static bool same_defines(const char *src, const char *first) {
+    const size_t len = line_len(first);
+    for (const char *p = next_define(src, src); p; p = next_define(src, p + 1))
+        if (line_len(p) != len || memcmp(p, first, len)) return false;
+    return true;
 }
 
 /* "ARRAY[i], ARRAY[j], ARRAY[k], ARRAY[l])" */
@@ -65,21 +103,36 @@ static bool parse_columns(const char *p, bs_inst_layout *layout) {
     return true;
 }
 
+static bool append(char *out, size_t cap, size_t *at, const char *text, size_t len) {
+    if (len >= cap - *at) return false;
+    memcpy(out + *at, text, len);
+    out[*at += len] = 0;
+    return true;
+}
+
 bool bs_inst_rewrite(const char *vs, const char *fs, char *out, size_t cap,
                      bs_inst_layout *layout) {
-    if (!vs || !fs) return false;
-    const char *line = strstr(vs, DEFINE_PREFIX);
-    if (!line || (line != vs && line[-1] != '\n')) return false;
-    if (strstr(line + 1, "#define WorldMatrix")) return false;
-    if (!parse_columns(line + strlen(DEFINE_PREFIX), layout)) return false;
-    if (!uses_word(vs, "WorldMatrix", line)) return false;
-    /* The fragment shader is compiled from the same defines; only a use counts. */
-    const char *fs_line = strstr(fs, DEFINE_PREFIX);
-    if (uses_word(fs, "WorldMatrix", fs_line)) return false;
-    const char *end = strchr(line, '\n');
-    if (!end) end = line + strlen(line);
-    const int n = snprintf(out, cap, "%.*s%s%s", (int)(line - vs), vs, INSTANCE_DECL, end);
-    return n > 0 && (size_t)n < cap;
+    if (!vs || !fs || !cap) return false;
+    const char *first = next_define(vs, vs);
+    if (!first || strncmp(first, DEFINE_PREFIX, sizeof DEFINE_PREFIX - 1)) return false;
+    if (!parse_columns(first + sizeof DEFINE_PREFIX - 1, layout)) return false;
+    if (!same_defines(vs, first) || !same_defines(fs, first)) return false;
+    if (!uses_word(vs, "WorldMatrix", NULL)) return false;
+    /* The fragment shader is compiled from the same defines; only a use counts.
+     * Neither shader may reach the matrix through the array itself. */
+    if (uses_word(fs, "WorldMatrix", NULL) || uses_word(vs, layout->array, layout) ||
+        uses_word(fs, layout->array, layout))
+        return false;
+    size_t at = 0;
+    const char *done = vs;
+    for (const char *p = first; p; p = next_define(vs, done)) {
+        if (!append(out, cap, &at, done, (size_t)(p - done)) ||
+            (p == first && !append(out, cap, &at, INSTANCE_DECL, sizeof INSTANCE_DECL - 1)) ||
+            !append(out, cap, &at, INSTANCE_DEFINE, sizeof INSTANCE_DEFINE - 1))
+            return false;
+        done = p + line_len(p);
+    }
+    return append(out, cap, &at, done, strlen(done));
 }
 
 /* ---- GL ------------------------------------------------------------------- */
@@ -382,7 +435,8 @@ static const char *link_clone(program *p, const char *vs) {
             why = "no free vertex attributes";
             break;
         }
-        const char name[] = { 'b', 's', '_', 'i', 'm', (char)('0' + k), 0 };
+        char name[16];
+        snprintf(name, sizeof name, "bs_inst_m%d", k);
         p->attrib[k] = free_loc;
         glBindAttribLocation(p->inst, (uint32_t)free_loc--, name);
     }
@@ -399,13 +453,14 @@ static const char *link_clone(program *p, const char *vs) {
 static const char *build(program *p) {
     if (!attached(p->prog, &p->vs, &p->fs)) return "shaders not attached";
     char *vs = source_of(p->vs), *fs = source_of(p->fs);
-    char *out = vs ? malloc(strlen(vs) + sizeof INSTANCE_DECL + 1) : NULL;
+    const size_t cap = vs ? 2 * strlen(vs) + sizeof INSTANCE_DECL : 0;
+    char *out = vs ? malloc(cap) : NULL;
     const char *why = NULL;
     bs_inst_layout layout;
     dump(p->prog, "vert", vs);
     dump(p->prog, "frag", fs);
     if (!vs || !fs || !out) why = "no shader source";
-    else if (!bs_inst_rewrite(vs, fs, out, strlen(vs) + sizeof INSTANCE_DECL + 1, &layout))
+    else if (!bs_inst_rewrite(vs, fs, out, cap, &layout))
         why = "not a rigid WorldMatrix shader";
     if (!why) {
         dump(p->prog, "inst.vert", out);
@@ -479,7 +534,13 @@ bool bs_inst_gl_draw(uint32_t mode, int32_t count, const bs_mesh_rec *recs, uint
     for (int i = 0; i < 4; i++) {
         int on = 0;
         glGetVertexAttribiv((uint32_t)p->attrib[i], GL_VERTEX_ATTRIB_ARRAY_ENABLED, &on);
-        if (on) return false;
+        if (on) {
+            static bool told;
+            if (!told) say("mesh_instance program %u: attribute %d already in use, stock "
+                           "draws", p->prog, p->attrib[i]);
+            told = true;
+            return false;
+        }
     }
     int array_buffer = 0;
     glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &array_buffer);

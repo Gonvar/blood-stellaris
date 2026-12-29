@@ -490,16 +490,33 @@ void bs_mesh_log_stats(const char *why) {
         bs_inst_stats b3;
         bs_inst_get_stats(&b3);
         say("mesh_batch(%s) b2_draws=%llu b2_calls=%llu b2_recs=%llu b2_runs=%llu "
-            "b2_frames=%llu b3_instanced_calls=%llu b3_instanced_recs=%llu b3_groups=%llu "
-            "b3_progs_ok=%llu b3_progs_fallback=%llu b3_gl_errors=%llu "
-            "b3_layout_mismatches=%llu fallback_recs=%llu", why,
+            "b2_frames=%llu fallback_recs=%llu", why,
             (unsigned long long)s->b2_draws, (unsigned long long)s->b2_calls,
             (unsigned long long)s->b2_recs, (unsigned long long)s->b2_runs,
-            (unsigned long long)s->b2_frames, (unsigned long long)b3.calls,
-            (unsigned long long)b3.recs, (unsigned long long)s->b3_groups,
-            (unsigned long long)b3.progs_ok, (unsigned long long)b3.progs_fallback,
-            (unsigned long long)b3.gl_errors, (unsigned long long)b3.mismatches,
-            (unsigned long long)s->fallback_recs);
+            (unsigned long long)s->b2_frames, (unsigned long long)s->fallback_recs);
+        /* Two more lines: say() holds 512 bytes. */
+        say("mesh_batch(%s) b3_instanced_calls=%llu b3_instanced_recs=%llu b3_groups=%llu "
+            "b3_ships=%llu b3_max_group=%llu b3_progs_ok=%llu b3_progs_fallback=%llu "
+            "b3_gl_errors=%llu b3_layout_mismatches=%llu", why,
+            (unsigned long long)b3.calls, (unsigned long long)b3.recs,
+            (unsigned long long)s->b3_groups, (unsigned long long)s->b3_ships,
+            (unsigned long long)s->b3_max_group, (unsigned long long)b3.progs_ok,
+            (unsigned long long)b3.progs_fallback, (unsigned long long)b3.gl_errors,
+            (unsigned long long)b3.mismatches);
+        char diff[256] = "-";
+        size_t used_diff = 0;
+        for (int i = 0; i < 10; i++) {
+            if (!s->b3_diff[i]) continue;
+            const int w = snprintf(diff + used_diff, sizeof diff - used_diff, "%sc%d:%llu",
+                                   used_diff ? "," : "", 4 + i,
+                                   (unsigned long long)s->b3_diff[i]);
+            if (w < 0 || (size_t)w >= sizeof diff - used_diff) break;
+            used_diff += (size_t)w;
+        }
+        say("mesh_batch(%s) b3_skip_small=%llu b3_skip_anim=%llu b3_skip_custom=%llu "
+            "b3_skip_other=%llu b3_custom_diff=%s", why,
+            (unsigned long long)s->b3_skip_small, (unsigned long long)s->b3_skip_anim,
+            (unsigned long long)s->b3_skip_custom, (unsigned long long)s->b3_skip_other, diff);
     }
 }
 

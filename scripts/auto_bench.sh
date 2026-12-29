@@ -253,5 +253,5 @@ fi
 echo "--- counters when the command fired"
 new_log | grep -E 'stats\(auto_cmd\)' | sed 's/^.*] /  /' || true
 echo "--- counters at exit"
-new_log | grep -E '(stats|fps|warp|gl_opt|cursor|mesh_opt|idle_sleep|chunk_opt|target_memo|country_pair_memo|damage_memo|governor|particle_cap|trail_thin|half_rate_fx)\(exit\)|gl_mt\(init\)' | sed 's/^.*] /  /' ||
+new_log | grep -E '(stats|fps|warp|gl_opt|cursor|mesh_opt|idle_sleep|chunk_opt|target_memo|country_pair_memo|damage_memo|governor|particle_cap|trail_thin|half_rate_fx|mesh_batch|emitter_guard)\(exit\)|gl_mt\(init\)' | sed 's/^.*] /  /' ||
     { echo "  (no exit stats; last periodic:)"; new_log | grep 'stats(periodic)' | tail -n 5; }

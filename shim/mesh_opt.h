@@ -78,7 +78,11 @@ typedef struct {
     uint64_t frames, total_recs, max_recs, distinct_res, groups, grouped_frames,
         lod_culled, capped, unknown, cam_rejected, overflow, runs_in, runs_out,
         anomalies, b2_frames, b2_calls, b2_draws, b2_runs, b2_recs, fallback_recs,
-        b3_groups;
+        b3_groups, b3_ships, b3_max_group,
+        /* records left out of instancing, summed over frames */
+        b3_skip_small, b3_skip_anim, b3_skip_custom, b3_skip_other,
+        /* skip_custom records differing from their siblings in c4..c13 */
+        b3_diff[10];
 } bs_mesh_stats;
 void bs_mesh_get_stats(bs_mesh_stats *out);
 void bs_mesh_reset_stats(void);

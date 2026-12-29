@@ -392,8 +392,17 @@ static void test_instance(void) {
         CHECK(s.b3_groups == (refuse ? 0 : 4) && inst_calls == (refuse ? 0 : 8));
         CHECK(s.fallback_recs == (refuse ? 296u : 2u));
         CHECK(ncalls == 5);                 /* one per group, one for the rest */
+        CHECK(s.b3_skip_anim == 1 && s.b3_skip_small == 1 && !s.b3_skip_custom);
+        CHECK(s.b3_ships == (refuse ? 0u : 298u) && (refuse || s.b3_max_group == 100));
     }
     refuse_instancing = false;
+    give_geometry(3, 1);                    /* one damaged ship among equals */
+    fill_inst(96);
+    putp(objects[5].raw, 0xb0, custom[2]);
+    objects[5].raw[0xb8] = sizeof custom[0];
+    bs_mesh_stats d = simulate_run(&c);
+    CHECK(d.b3_groups == 3 && d.b3_skip_custom == 1 && !d.b3_skip_small && ndraws == 96);
+    CHECK(d.b3_diff[1] == 1 && !d.b3_diff[0] && !d.b3_diff[2]);
     give_geometry(3, 1);                    /* small groups: ordinary path */
     fill_inst(21);
     CHECK(simulate_run(&c).b3_groups == 0 && ncalls == 1 && ndraws == 21);

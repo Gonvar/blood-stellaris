@@ -3,8 +3,9 @@
  *
  * gfx_glsl_builder turns a float4x4 constant into
  *     #define WorldMatrix mat4(UNIFORM1[a], UNIFORM1[b], UNIFORM1[c], UNIFORM1[d])
- * The instanced clone of a program replaces that line with four vec4 attributes
- * that advance per instance (ARB_instanced_arrays); gl_InstanceID is not needed.
+ * once per constant buffer layout. The instanced clone of a program replaces
+ * every copy with four vec4 attributes, bs_inst_m0..m3, that advance per
+ * instance (ARB_instanced_arrays); gl_InstanceID is not needed.
  *
  * The game draws one representative ship of a group as usual. Right after its
  * draw call the other ships are drawn with the clone, on the same buffers,
@@ -30,7 +31,8 @@ typedef struct {
 } bs_inst_layout;
 
 /* Rewrite a vertex shader into `out`. False if the shaders do not match the
- * pattern above, the fragment shader needs WorldMatrix too, or out is small. */
+ * pattern above, the fragment shader needs WorldMatrix too, either shader reads
+ * one of the matrix's array elements directly, or out is small. */
 bool bs_inst_rewrite(const char *vs, const char *fs, char *out, size_t cap,
                      bs_inst_layout *layout);
 

@@ -3,9 +3,11 @@
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/gl.h>
 #include <OpenGL/glext.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "mesh_inst.h"
 
@@ -13,14 +15,23 @@ static int failures;
 #define CHECK(c) do { if (!(c)) { failures++; \
     printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); } } while (0)
 
+#define MATRIX \
+    "#define WorldMatrix mat4(UNIFORM1[0], UNIFORM1[1], UNIFORM1[2], UNIFORM1[3])\n"
+
 /* The shape gfx_glsl_builder emits: #version 120, vec4 arrays per constant
- * buffer and a define per member. */
+ * buffer and a define per member, repeated per buffer layout. */
 #define HEAD \
     "#version 120\n#define PDX_OPENGL 1\n#define float4x4 mat4\n" \
     "uniform vec4 UNIFORM0[4];\nuniform vec4 UNIFORM1[28];\n" \
     "#define ViewProjectionMatrix mat4(UNIFORM0[0], UNIFORM0[1], UNIFORM0[2], UNIFORM0[3])\n" \
-    "#define WorldMatrix mat4(UNIFORM1[0], UNIFORM1[1], UNIFORM1[2], UNIFORM1[3])\n" \
-    "#define Erosion UNIFORM1[4]\n"
+    MATRIX \
+    "#define Erosion UNIFORM1[4]\n" \
+    "vec4 CamLightDir(int nIndex) { return UNIFORM1[8 + nIndex]; }\n" \
+    "// uniform vec4 UNIFORM1[10];\n" \
+    MATRIX \
+    "#define Erosion UNIFORM1[4]\n" \
+    "// uniform vec4 UNIFORM1[9];\n" \
+    MATRIX
 
 static const char VS[] = HEAD
     "attribute vec3 in_POSITION;\nattribute vec2 in_TEXCOORD0;\nvarying vec2 v_uv;\n"
@@ -41,8 +52,17 @@ static void test_rewrite(void) {
     bs_inst_layout l;
     CHECK(bs_inst_rewrite(VS, FS, out, sizeof out, &l));
     CHECK(!strcmp(l.array, "UNIFORM1") && l.column[0] == 0 && l.column[3] == 3);
-    CHECK(strstr(out, "attribute vec4 bs_im3;\n#define WorldMatrix mat4(bs_im0, bs_im1, "
-                      "bs_im2, bs_im3)\n#define Erosion"));
+    CHECK(strstr(out, "attribute vec4 bs_inst_m3;\n#define WorldMatrix mat4(bs_inst_m0, "
+                      "bs_inst_m1, bs_inst_m2, bs_inst_m3)\n#define Erosion"));
+    int defines = 0;
+    for (const char *p = out; (p = strstr(p, "#define WorldMatrix mat4(bs_inst_m0")); p++)
+        defines++;
+    CHECK(defines == 3);
+    CHECK(!bs_inst_rewrite(HEAD "#define WorldMatrix mat4(A[0], A[1], A[2], A[3])\n"
+                           "void main() { WorldMatrix; }\n", FS, out, sizeof out, &l));
+    /* the matrix reached through its array instead */
+    CHECK(!bs_inst_rewrite(VS, HEAD "void main() { gl_FragColor = UNIFORM1[3]; }\n", out,
+                           sizeof out, &l));
     CHECK(!strstr(out, "#define WorldMatrix mat4(UNIFORM1"));
     CHECK(strstr(out, "gl_Position = ViewProjectionMatrix * p;"));
     CHECK(!bs_inst_rewrite(VS, FS_WORLD, out, sizeof out, &l));
@@ -221,8 +241,180 @@ static void test_gl(void) {
     CGLDestroyPixelFormat(format);
 }
 
+static char *slurp(const char *path) {
+    FILE *f = fopen(path, "r");
+    if (!f) return NULL;
+    static const size_t cap = 256 * 1024;
+    char *s = calloc(1, cap);
+    const size_t n = fread(s, 1, cap - 1, f);
+    fclose(f);
+    CHECK(n > 0 && n < cap - 1);
+    return s;
+}
+
+#define BIG 128
+/* Column-major, turned about z and x so a transposed upload would show. */
+static void pose(float m[16], float x, float y, float turn) {
+    const float c = cosf(turn), s = sinf(turn);
+    const float v[16] = { c, s, 0, 0,  -s * 0.8f, c * 0.8f, 0.6f, 0,
+                          s * 0.6f, -c * 0.6f, 0.8f, 0,  x, y, 0, 1 };
+    memcpy(m, v, sizeof v);
+}
+
+/* The programs that drew the ships in a live battle, if they have been dumped
+ * (BS_DUMP_SHADERS=/tmp/bs_shaders): the instanced draw must give the picture
+ * that one stock draw per ship gives. */
+static void test_real_shaders(void) {
+    static const int progs[] = { 322, 382, 634 };
+    static const char *const attribs[] = { "in_POSITION", "in_TEXCOORD0", "in_TEXCOORD1",
+                                           "in_TEXCOORD2", "in_TEXCOORD3" };
+    if (access("/tmp/bs_shaders/prog322.vert", R_OK)) {
+        printf("test_inst: no /tmp/bs_shaders, real ship shaders not tested\n");
+        return;
+    }
+    const CGLPixelFormatAttribute attrs[] = {
+        kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_Legacy,
+        kCGLPFAColorSize, (CGLPixelFormatAttribute)32, (CGLPixelFormatAttribute)0 };
+    CGLPixelFormatObj format = NULL;
+    CGLContextObj ctx = NULL;
+    GLint count = 0;
+    CHECK(!CGLChoosePixelFormat(attrs, &format, &count) && format);
+    CHECK(format && !CGLCreateContext(format, NULL, &ctx) && ctx);
+    if (!ctx) return;
+    CGLSetCurrentContext(ctx);
+
+    GLuint fbo, color, vb, ib;
+    glGenFramebuffersEXT(1, &fbo);
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, fbo);
+    glGenRenderbuffersEXT(1, &color);
+    glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, color);
+    glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, GL_RGBA8, BIG, BIG);
+    glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT,
+                                 GL_RENDERBUFFER_EXT, color);
+    glViewport(0, 0, BIG, BIG);
+    static const float quad[] = { -0.15f, -0.15f, 0,  0.15f, -0.15f, 0,
+                                  0.15f, 0.15f, 0,  -0.15f, 0.15f, 0 };
+    static const unsigned short index[] = { 0, 1, 2, 0, 2, 3 };
+    glGenBuffers(1, &vb);
+    glBindBuffer(GL_ARRAY_BUFFER, vb);
+    glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+    glGenBuffers(1, &ib);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof index, index, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 3, GL_FLOAT, 0, 12, NULL);
+    glEnableVertexAttribArray(0);
+    glVertexAttrib3f(1, 0, 0, 1);               /* normal */
+    glVertexAttrib4f(2, 1, 0, 0, 1);            /* tangent */
+    glVertexAttrib2f(3, 0.5f, 0.5f);            /* uv */
+
+    static const float at[SHIPS][2] = {
+        { -0.6f, -0.6f }, { 0.6f, -0.6f }, { 0.0f, 0.0f }, { -0.6f, 0.6f }, { 0.6f, 0.6f } };
+    static bs_mesh_rec fleet[SHIPS];
+    for (int i = 0; i < SHIPS; i++) pose(fleet[i].m, at[i][0], at[i][1], 0.3f * (float)i);
+    static const float identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    bs_inst_reset();
+
+    for (size_t k = 0; k < sizeof progs / sizeof *progs; k++) {
+        char path[64];
+        snprintf(path, sizeof path, "/tmp/bs_shaders/prog%d.vert", progs[k]);
+        char *vs = slurp(path);
+        snprintf(path, sizeof path, "/tmp/bs_shaders/prog%d.frag", progs[k]);
+        char *fs = slurp(path);
+        CHECK(vs && fs);
+        if (!vs || !fs) { free(vs); free(fs); continue; }
+
+        /* The rewritten source on its own, with every location we care about. */
+        const size_t cap = 2 * strlen(vs);
+        char *out = malloc(cap);
+        bs_inst_layout l;
+        CHECK(bs_inst_rewrite(vs, fs, out, cap, &l));
+        CHECK(!strcmp(l.array, "UNIFORM1") && l.column[0] == 0 && l.column[3] == 3);
+        const GLuint v = shader(GL_VERTEX_SHADER, out), f = shader(GL_FRAGMENT_SHADER, fs);
+        const GLuint clone = glCreateProgram();
+        glAttachShader(clone, v);
+        glAttachShader(clone, f);
+        for (GLuint a = 0; a < 5; a++) glBindAttribLocation(clone, a, attribs[a]);
+        for (int c = 0; c < 4; c++) {
+            char name[16];
+            snprintf(name, sizeof name, "bs_inst_m%d", c);
+            glBindAttribLocation(clone, (GLuint)(12 + c), name);
+        }
+        glLinkProgram(clone);
+        GLint ok = 0;
+        glGetProgramiv(clone, GL_LINK_STATUS, &ok);
+        CHECK(ok);
+        for (GLuint a = 0; a < 4; a++) CHECK(glGetAttribLocation(clone, attribs[a]) == (GLint)a);
+        for (int c = 0; c < 4; c++) {
+            char name[16];
+            snprintf(name, sizeof name, "bs_inst_m%d", c);
+            CHECK(glGetAttribLocation(clone, name) == 12 + c);
+        }
+        glDeleteProgram(clone);
+
+        /* The stock program, then the module's own clone of it. */
+        const GLuint stock = glCreateProgram();
+        glAttachShader(stock, shader(GL_VERTEX_SHADER, vs));
+        glAttachShader(stock, shader(GL_FRAGMENT_SHADER, fs));
+        for (GLuint a = 0; a < 5; a++) glBindAttribLocation(stock, a, attribs[a]);
+        glLinkProgram(stock);
+        glGetProgramiv(stock, GL_LINK_STATUS, &ok);
+        CHECK(ok);
+        glUseProgram(stock);
+        glUniform4fv(glGetUniformLocation(stock, "UNIFORM0[0]"), 4, identity);
+        const GLint world = glGetUniformLocation(stock, "UNIFORM1[0]");
+        CHECK(world >= 0);
+        /* One unit per sampler, as the game has: a 2D and a cube sampler on
+         * the same unit make every draw invalid. */
+        for (int t = 0; t < 16; t++) {
+            char name[8];
+            snprintf(name, sizeof name, "tex%d", t);
+            const GLint at_unit = glGetUniformLocation(stock, name);
+            if (at_unit >= 0) glUniform1i(at_unit, t);
+        }
+        while (glGetError() != GL_NO_ERROR) {}
+
+        static unsigned char one[BIG * BIG * 4], inst[BIG * BIG * 4];
+        glClearColor(1, 0, 1, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        for (int i = 0; i < SHIPS; i++) {
+            glUniform4fv(world, 4, fleet[i].m);
+            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, NULL);
+        }
+        glReadPixels(0, 0, BIG, BIG, GL_RGBA, GL_UNSIGNED_BYTE, one);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glUniform4fv(world, 4, fleet[0].m);
+        bs_inst_begin(fleet, SHIPS);
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, NULL);
+        bs_inst_after_draw(GL_TRIANGLES, 6, 0);
+        CHECK(bs_inst_end());
+        glReadPixels(0, 0, BIG, BIG, GL_RGBA, GL_UNSIGNED_BYTE, inst);
+        int drawn = 0, differ = 0;
+        for (int i = 0; i < BIG * BIG * 4; i += 4) {
+            drawn += !(one[i] == 255 && one[i + 1] == 0 && one[i + 2] == 255);
+            for (int c = 0; c < 4; c++)
+                if (abs(one[i + c] - inst[i + c]) > 1) { differ++; break; }
+        }
+        CHECK(drawn > 500 && differ == 0);
+        CHECK(glGetError() == GL_NO_ERROR);
+        printf("test_inst: prog%d clone links, bs_inst_m0..m3 bound, pixels drawn=%d "
+               "differing=%d\n", progs[k], drawn, differ);
+        free(out);
+        free(vs);
+        free(fs);
+    }
+    bs_inst_stats s;
+    bs_inst_get_stats(&s);
+    CHECK(s.progs_ok == 3 && !s.progs_fallback && !s.gl_errors && !s.mismatches &&
+          s.calls == 3);
+    bs_inst_reset();
+    CGLSetCurrentContext(NULL);
+    CGLDestroyContext(ctx);
+    CGLDestroyPixelFormat(format);
+}
+
 int main(void) {
     test_rewrite();
+    test_real_shaders();
     test_gl();
     printf("test_inst: %s\n", failures ? "FAIL" : "PASS");
     return failures != 0;
