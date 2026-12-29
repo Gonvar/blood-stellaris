@@ -125,13 +125,20 @@ bs_tick_fn bs_tick_orig;
 _Atomic uint64_t bs_sim_tick;
 _Atomic int bs_tick_depth;
 _Atomic uint64_t bs_tick_time;
+void (*bs_tick_enter_hook)(void);
+void (*bs_tick_exit_hook)(uint64_t elapsed);
 
 uint64_t bs_tick(void *state, void *cmd) {
     atomic_fetch_add_explicit(&bs_sim_tick, 1, memory_order_acq_rel);
     const uint64_t t0 = cntvct();
     const int outer = atomic_fetch_add_explicit(&bs_tick_depth, 1, memory_order_acq_rel);
+    if (!outer && bs_tick_enter_hook) bs_tick_enter_hook();
     const uint64_t r = bs_tick_orig(state, cmd);
-    if (!outer) atomic_fetch_add_explicit(&bs_tick_time, cntvct() - t0, memory_order_relaxed);
+    if (!outer) {
+        const uint64_t elapsed = cntvct() - t0;
+        atomic_fetch_add_explicit(&bs_tick_time, elapsed, memory_order_relaxed);
+        if (bs_tick_exit_hook) bs_tick_exit_hook(elapsed);
+    }
     atomic_fetch_sub_explicit(&bs_tick_depth, 1, memory_order_acq_rel);
     return r;
 }
@@ -251,6 +258,8 @@ bs_hook_status bs_no_target_copy(uint32_t *site, uintptr_t code_start,
 const uint64_t *bs_modscan_defs_slot;
 void *bs_weapon_orig;
 uint64_t bs_prefetch_calls;
+uint32_t (*bs_deadline_is_last)(uint32_t index);
+void *bs_deadline_next;
 
 /* ---- installation -------------------------------------------------------- */
 
@@ -259,6 +268,7 @@ static struct {
     const bs_image_info *img;
     unsigned requested, installed;
     bool worker, fast_sin, fast_sqrt, modscan, prefetch, opinion, tick;
+    bool chunk, target, pair, damage;
 } P;
 
 __attribute__((format(printf, 1, 2)))
@@ -301,10 +311,10 @@ static bool refuse(const char *name, uint64_t offset) {
 
 static bool entry_patch(const char *name, uint64_t offset, size_t len, uint64_t hash,
                         void *replacement, void **orig) {
-    static bs_hook hooks[8];
+    static bs_hook hooks[12];
     static unsigned n;
     P.requested++;
-    if (n == 8 || !bytes_match(offset, len, hash)) return refuse(name, offset);
+    if (n == 12 || !bytes_match(offset, len, hash)) return refuse(name, offset);
     return report(name, offset,
                   bs_hook_install_entry(&hooks[n++], at(offset), replacement, orig,
                                         P.img->text_end));
@@ -312,9 +322,9 @@ static bool entry_patch(const char *name, uint64_t offset, size_t len, uint64_t 
 
 static bool call_patch(const char *name, uint64_t offset, void *replacement,
                        void **orig) {
-    static bs_hook hooks[4];
+    static bs_hook hooks[8];
     static unsigned n;
-    if (n == 4) return refuse(name, offset);
+    if (n == 8) return refuse(name, offset);
     return report(name, offset,
                   bs_hook_install_call(&hooks[n++], at(offset), replacement, orig));
 }
@@ -341,6 +351,72 @@ static bool on(const char *name, bool fallback) {
     return v && *v ? strcmp(v, "1") == 0 : fallback;
 }
 
+/* ---- Phase 4B: A1-A4 ----------------------------------------------------- */
+
+/* +0x2795748: the job splitter both A1 and A2 wrap. */
+static bool scheduler_matches(void) {
+    return bytes_match(0x2795748, 0x138, 0x22585e0733d4f964ull);
+}
+
+static void install_chunk_opt(void) {
+    static const struct { uint64_t call, site; size_t len; uint64_t hash; } S[2] = {
+        { 0x7de72c, 0x7de710, 0x24, 0x1ce1b01f3d247105ull },    /* ticks_per_turn 1 */
+        { 0x7de87c, 0x7de864, 0x34, 0x6df374899474db44ull },    /* warp */
+    };
+    const char *v = getenv("BS_SHIP_CHUNK");
+    const long chunk = v && *v ? strtol(v, NULL, 10) : 16;
+    bs_ship_chunk = chunk < 1 ? 0 : chunk > 100000 ? 100000 : (int32_t)chunk;
+    /* Verify everything first: a patched call would change the site's hash. */
+    bool ok[2];
+    for (int i = 0; i < 2; i++)
+        ok[i] = scheduler_matches() && bytes_match(S[i].site, S[i].len, S[i].hash);
+    for (int i = 0; i < 2; i++) {
+        P.requested++;
+        if (!ok[i]) refuse("chunk_opt", S[i].call);
+        else P.chunk |= call_patch("chunk_opt", S[i].call, (void *)bs_ship_sched,
+                                   (void **)&bs_sched_orig);
+    }
+    say("perf chunk_opt target_chunk=%d", bs_ship_chunk);
+}
+
+static void install_target_memo(bool shadow) {
+    const bool ok = scheduler_matches() &&
+        bytes_match(0xd993e8, 0x44, 0xff44b1dc52028e7bull) &&
+        bytes_match(0x2795880, 0x38, 0x78b6ef0db89271b8ull) &&  /* +0x14 = job count */
+        bytes_match(0x2745dd8, 0x140, 0x9a24d166c001b7cfull) && /* job index setter */
+        bytes_match(0xd9cc48, 0x214, 0x978b132b94f1b482ull);
+    if (!ok) {
+        P.requested += 2;
+        refuse("target_memo", 0xd9cc48);
+        return;
+    }
+    bs_fill_index = (bs_index_fn)(void *)at(0x2745dd8);
+    bs_target_memo_mode = shadow ? BS_TARGET_SHADOW : BS_TARGET_LIVE;
+    P.target = entry_patch("target_memo", 0xd9cc48, 0x214, 0x978b132b94f1b482ull,
+                           (void *)bs_target_fill, (void **)&bs_fill_orig);
+    P.requested++;
+    /* Never serial without the memo. In shadow mode the wrapper only passes. */
+    if (P.target)
+        call_patch("target_fill_sched", 0xd99408, (void *)bs_fill_sched,
+                   (void **)&bs_sched_orig);
+    else
+        bs_target_memo_mode = BS_TARGET_OFF;
+    say("perf target_memo mode=%s", !P.target ? "off" : shadow ? "shadow" : "live");
+}
+
+static void install_damage_memo(bool shadow) {
+    P.requested++;
+    if (!bytes_match(0xd9c3ac, 0x18, 0xb33be713ee28fdfdull) ||
+        !bytes_match(0x12deb2c, 0x4ec, 0x107673b2cb27f782ull)) {
+        refuse("damage_memo", 0xd9c3bc);
+        return;
+    }
+    bs_damage_shadow = shadow;
+    P.damage = call_patch("damage_memo", 0xd9c3bc, (void *)bs_damage,
+                          (void **)&bs_damage_orig);
+    say("perf damage_memo shadow=%d", shadow);
+}
+
 void bs_perf_setup(const bs_image_info *img, bs_perf_log_fn log) {
     P.img = img;
     P.log = log;
@@ -349,7 +425,12 @@ void bs_perf_setup(const bs_image_info *img, bs_perf_log_fn log) {
 
     const char *fps = getenv("BS_TARGET_FPS");
     const bool warp = fps && strtol(fps, NULL, 10) > 0;
-    if (worker || opinion || warp)
+    const bool target_shadow = on("BS_TARGET_MEMO_SHADOW", false);
+    const bool target = target_shadow || on("BS_TARGET_MEMO", false);
+    const bool pair = on("BS_COUNTRY_PAIR_MEMO", false);
+    const bool damage_shadow = on("BS_DAMAGE_MEMO_SHADOW", false);
+    const bool damage = damage_shadow || on("BS_DAMAGE_MEMO", false);
+    if (worker || opinion || warp || target || pair || damage)
         P.tick = entry_patch("sim_tick", 0x7c6a5c, 0x40, 0x7dc67c38fc3004b6ull,
                              (void *)bs_tick, (void **)&bs_tick_orig);
 
@@ -413,6 +494,17 @@ void bs_perf_setup(const bs_image_info *img, bs_perf_log_fn log) {
                                     (void **)&bs_opinion_orig);
         }
     }
+    if (on("BS_CHUNK_OPT", false)) install_chunk_opt();
+    if ((target || pair || damage) && !P.tick) {
+        P.requested++;
+        say("perf battle memos refused: need the sim_tick hook");
+    } else {
+        if (target) install_target_memo(target_shadow);
+        if (pair)
+            P.pair = entry_patch("country_pair_memo", 0x13fd20, 0x264, 0x24ca1fe876bb6becull,
+                                 (void *)bs_country_flags, (void **)&bs_pair_orig);
+        if (damage) install_damage_memo(damage_shadow);
+    }
     if (P.requested)
         say("perf: %u/%u patches installed", P.installed, P.requested);
 }
@@ -439,6 +531,34 @@ void bs_perf_log_stats(const char *why) {
     if (P.prefetch)
         say("stats(%s) perf prefetch calls=%llu", why,
             (unsigned long long)bs_prefetch_calls);
+    if (P.chunk) {
+        uint64_t calls, clamped;
+        bs_chunk_counts(&calls, &clamped);
+        say("chunk_opt(%s) calls=%llu clamped=%llu target_chunk=%d", why,
+            (unsigned long long)calls, (unsigned long long)clamped, bs_ship_chunk);
+    }
+    if (P.target) {
+        bs_memo_counts c;
+        bs_target_counts(&c);
+        say("target_memo(%s) hits=%llu misses=%llu shadow_ok=%llu shadow_mismatches=%llu "
+            "first_diff_off=%lld", why, (unsigned long long)c.hits,
+            (unsigned long long)c.misses, (unsigned long long)c.shadow_ok,
+            (unsigned long long)c.shadow_mismatches, (long long)c.first_diff_off);
+    }
+    if (P.pair) {
+        uint64_t h, m, b;
+        bs_pair_counts(&h, &m, &b);
+        say("country_pair_memo(%s) hits=%llu misses=%llu hit_rate=%.1f%% bypasses=%llu", why,
+            (unsigned long long)h, (unsigned long long)m,
+            h + m ? 100.0 * (double)h / (double)(h + m) : 0.0, (unsigned long long)b);
+    }
+    if (P.damage) {
+        uint64_t h, m, bad;
+        bs_damage_counts(&h, &m, &bad);
+        say("damage_memo(%s) hits=%llu misses=%llu hit_rate=%.1f%% shadow_mismatches=%llu",
+            why, (unsigned long long)h, (unsigned long long)m,
+            h + m ? 100.0 * (double)h / (double)(h + m) : 0.0, (unsigned long long)bad);
+    }
     if (P.opinion) {
         uint64_t h, m, b;
         bs_opinion_counts(&h, &m, &b);

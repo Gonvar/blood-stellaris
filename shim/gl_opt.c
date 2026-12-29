@@ -35,7 +35,7 @@
 
 #define DRAW_TRAILS_OFFSET 0x35c5920ull
 #define DRAW_PARTICLES_OFFSET 0x35c6853ull
-#define CURSOR_WINDOW_NS 100000000ull
+#define CURSOR_WINDOW_MS 1000     /* BS_CURSOR_WINDOW_MS */
 
 #define ADD(c) atomic_fetch_add_explicit(&(c), 1, memory_order_relaxed)
 #define LOAD(c) ((uint64_t)atomic_load_explicit(&(c), memory_order_relaxed))
@@ -225,13 +225,13 @@ static void gl_mt_init(void) {
 typedef void (*set_fn)(id self, SEL cmd);
 static set_fn cursor_orig;
 static id cursor_last;
-static uint64_t cursor_last_ns;
+static uint64_t cursor_last_ns, cursor_window_ns;
 static _Atomic uint64_t cursor_passed, cursor_deduped;
 
 static void cursor_set(id self, SEL cmd) {
     if (pthread_main_np()) {
         const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (self == cursor_last && now - cursor_last_ns < CURSOR_WINDOW_NS) {
+        if (self == cursor_last && now - cursor_last_ns < cursor_window_ns) {
             ADD(cursor_deduped);
             return;
         }
@@ -253,6 +253,10 @@ bool bs_cursor_install(void) {
     if (cursor_orig) return true;
     Method m = cursor_method();
     if (!m) return false;
+    const char *v = getenv("BS_CURSOR_WINDOW_MS");
+    long ms = v && *v ? strtol(v, NULL, 10) : CURSOR_WINDOW_MS;
+    if (ms < 0 || ms > 60000) ms = CURSOR_WINDOW_MS;
+    cursor_window_ns = (uint64_t)ms * 1000000u;
     /* Set before the swap: another thread may call in right after it. */
     cursor_orig = (set_fn)method_getImplementation(m);
     method_setImplementation(m, (IMP)cursor_set);

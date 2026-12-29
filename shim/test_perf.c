@@ -448,6 +448,296 @@ static void test_prefetch(void) {
     CHECK(bs_prefetch_calls == 16);
 }
 
+/* ---- Phase 4B kernels ---------------------------------------------------- */
+
+static uint8_t g_sched_out[0x20];
+static int32_t g_fake_chunk;
+static void *fake_sched(void *out, uint64_t begin, uint64_t end, uint64_t mode,
+                        uint64_t max_jobs, const void *pool) {
+    (void)begin; (void)end; (void)mode; (void)max_jobs; (void)pool;
+    const int32_t jobs = 11;
+    memcpy((uint8_t *)out + 0x14, &jobs, 4);
+    memcpy((uint8_t *)out + 0x18, &g_fake_chunk, 4);
+    return out;
+}
+
+static int32_t word_at(int off) {
+    int32_t v;
+    memcpy(&v, g_sched_out + off, 4);
+    return v;
+}
+
+static int32_t clamp_one(int32_t chunk, int32_t limit) {
+    g_fake_chunk = chunk;
+    bs_ship_chunk = limit;
+    CHECK(bs_ship_sched(g_sched_out, 0, 100, 1, ~0ull, NULL) == g_sched_out);
+    return word_at(0x18);
+}
+
+static uint64_t sched_in_tick(void *state, void *cmd) {
+    (void)cmd;
+    bs_fill_sched(g_sched_out, 0, 100, 1, ~0ull, NULL);
+    *(int32_t *)state = word_at(0x14);
+    return 0;
+}
+
+static void test_chunk(void) {
+    bs_sched_orig = fake_sched;
+    CHECK(clamp_one(452, 16) == 16 && clamp_one(16, 16) == 16 && clamp_one(3, 16) == 3);
+    CHECK(clamp_one(-1, 16) == -1 && clamp_one(452, 0) == 452);
+    uint64_t calls, clamped;
+    bs_chunk_counts(&calls, &clamped);
+    CHECK(calls == 5 && clamped == 1);
+    /* Serial only with the live memo, never in shadow mode or without it. */
+    bs_tick_orig = sched_in_tick;
+    static const int32_t want[3] = { 11, 1, 11 };
+    for (int mode = BS_TARGET_OFF; mode <= BS_TARGET_SHADOW; mode++) {
+        bs_target_memo_mode = (bs_target_mode)mode;
+        int32_t jobs = 0;
+        bs_tick(&jobs, NULL);
+        CHECK(jobs == want[mode]);
+    }
+    bs_target_memo_mode = BS_TARGET_OFF;
+}
+
+/* A stand-in for +0xd9cc48: same inputs, same written bytes. */
+enum { NSHIPS = 300 };
+static uint8_t t_ship[NSHIPS * 64], t_tgt[NSHIPS * 64], t_struct[0xa0];
+static int64_t t_pos[2];
+static uint64_t t_closure[3];
+static _Atomic uint64_t t_filled;
+static uint64_t t_drift;                    /* a value changing within a tick */
+
+static void fake_fill(const void *closure, int32_t begin, int32_t end) {
+    const uint64_t *cl = closure;
+    const int64_t *pos = (const int64_t *)cl[2];
+    const uint8_t *target = (const uint8_t *)cl[1];
+    uint8_t *ships, *tgts;
+    memcpy(&ships, target + 0x80, 8);
+    memcpy(&tgts, target + 0x98, 8);
+    for (int32_t i = begin; i < end; i++) {
+        uint8_t *s = ships + i * 64, *t = tgts + i * 64;
+        uint32_t id;
+        memcpy(&id, s + 0x38, 4);
+        const uint64_t h = id * 0x9E3779B97F4A7C15ull;
+        const int64_t x = (int64_t)(h % 100000) - 50000, y = (int64_t)(h >> 40) - 8000000;
+        const uint64_t dist = (uint64_t)llabs(pos[0] - x) + (uint64_t)llabs(pos[1] - y);
+        uint8_t a[64], b[64];
+        for (int k = 0; k < 64; k++) a[k] = (uint8_t)(h >> (k % 57)), b[k] = (uint8_t)(a[k] + 3);
+        memcpy(a + 0x10, &x, 8);
+        memcpy(a + 0x18, &y, 8);
+        memcpy(s, a, 8);
+        memcpy(s + 0x10, a + 0x10, 0x1e);
+        memcpy(s + 0x30, &dist, 8);
+        memcpy(s + 0x38, &id, 4);
+        memcpy(b + 8, &t_drift, 8);
+        memcpy(t, b, 0x38);
+        uint16_t flags;
+        memcpy(&flags, t + 0x3c, 2);
+        flags |= (uint16_t)(h >> 7 & 0x0ff0);
+        memcpy(t + 0x3c, &flags, 2);
+        atomic_fetch_add(&t_filled, 1);
+    }
+}
+
+/* Junk in the records, ids and earlier flags as the serial code leaves them. */
+static void seed_records(void) {
+    for (size_t i = 0; i < sizeof t_ship; i++) t_ship[i] = (uint8_t)rnd(), t_tgt[i] = (uint8_t)rnd();
+    for (int i = 0; i < NSHIPS; i++) {
+        const uint32_t id = 0x01000000u + (uint32_t)i;
+        memcpy(t_ship + i * 64 + 0x38, &id, 4);
+    }
+    t_pos[0] = (int64_t)(rnd() % 200000) - 100000;
+    t_pos[1] = (int64_t)(rnd() % 200000) - 100000;
+}
+
+static void *fill_part(void *arg) {
+    const int k = (int)(intptr_t)arg;
+    bs_target_fill(t_closure, k * NSHIPS / 4, (k + 1) * NSHIPS / 4);
+    return NULL;
+}
+
+/* Fill once per "attacking fleet"; the memo's result must equal the original's. */
+static uint64_t fleets(void *state, void *cmd) {
+    (void)cmd;
+    static uint8_t ship0[sizeof t_ship], tgt0[sizeof t_tgt], ship1[sizeof t_ship],
+        tgt1[sizeof t_tgt];
+    for (int fleet = 0; fleet < 6; fleet++) {
+        seed_records();
+        memcpy(ship0, t_ship, sizeof t_ship);
+        memcpy(tgt0, t_tgt, sizeof t_tgt);
+        fake_fill(t_closure, 0, NSHIPS);
+        memcpy(ship1, t_ship, sizeof t_ship);
+        memcpy(tgt1, t_tgt, sizeof t_tgt);
+        memcpy(t_ship, ship0, sizeof t_ship);
+        memcpy(t_tgt, tgt0, sizeof t_tgt);
+        if (*(int *)state) t_drift++;
+        const uint64_t before = atomic_load(&t_filled);
+        pthread_t t[4];
+        for (int k = 0; k < 4; k++) pthread_create(&t[k], NULL, fill_part, (void *)(intptr_t)k);
+        for (int k = 0; k < 4; k++) pthread_join(t[k], NULL);
+        if (!*(int *)state) {
+            CHECK(!memcmp(t_ship, ship1, sizeof t_ship) && !memcmp(t_tgt, tgt1, sizeof t_tgt));
+            if (bs_target_memo_mode == BS_TARGET_LIVE && fleet)
+                CHECK(atomic_load(&t_filled) - before < NSHIPS / 10);
+        }
+    }
+    return 0;
+}
+
+static void test_target_memo(void) {
+    bs_fill_orig = fake_fill;
+    const uint8_t *ships = t_ship, *tgts = t_tgt;
+    memcpy(t_struct + 0x80, &ships, 8);
+    memcpy(t_struct + 0x98, &tgts, 8);
+    t_closure[1] = (uint64_t)t_struct;
+    t_closure[2] = (uint64_t)t_pos;
+    bs_tick_orig = fleets;
+    int drift = 0;
+    bs_memo_counts c;
+    bs_target_memo_mode = BS_TARGET_LIVE;
+    bs_tick(&drift, NULL);
+    bs_target_counts(&c);
+    CHECK(c.hits > 1000 && c.shadow_ok == 0 && c.shadow_mismatches == 0);
+    bs_target_memo_mode = BS_TARGET_SHADOW;
+    const uint64_t before = atomic_load(&t_filled);
+    bs_tick(&drift, NULL);
+    CHECK(atomic_load(&t_filled) - before == 2 * 6 * NSHIPS);   /* always recomputes */
+    bs_target_counts(&c);
+    CHECK(c.shadow_ok > 1000 && c.shadow_mismatches == 0 && c.first_diff_off == -1);
+    drift = 1;                                              /* staleness is seen */
+    bs_tick(&drift, NULL);
+    bs_target_counts(&c);
+    CHECK(c.shadow_mismatches > 0 && c.first_diff_off == 64 + 8);
+    printf("  target memo: hits=%llu misses=%llu shadow_ok=%llu injected_mismatches=%llu\n",
+           c.hits, c.misses, c.shadow_ok, c.shadow_mismatches);
+    bs_target_memo_mode = BS_TARGET_OFF;
+}
+
+static uint64_t g_pair_calls, g_pair_bias;
+static uint64_t fake_pair(void *a, void *b) {
+    g_pair_calls++;
+    return ((uint64_t)a * 3 + (uint64_t)b + g_pair_bias) >> 3 & 0xffff;
+}
+
+static uint64_t pair_body(void *state, void *cmd) {
+    (void)state; (void)cmd;
+    static uint64_t a[1], b[1];
+    const uint64_t n = g_pair_calls, ab = fake_pair(a, b), ba = fake_pair(b, a);
+    CHECK(bs_country_flags(a, b) == ab && bs_country_flags(a, b) == ab);
+    CHECK(bs_country_flags(b, a) == ba);                    /* direction matters */
+    CHECK(g_pair_calls == n + 4);
+    CHECK(bs_country_flags(NULL, b) == fake_pair(NULL, b)); /* odd input bypasses */
+    CHECK(g_pair_calls == n + 6);
+    return 0;
+}
+
+static void test_pair(void) {
+    static uint64_t a[1], b[1];
+    bs_pair_orig = fake_pair;
+    const uint64_t n = g_pair_calls;
+    bs_country_flags(a, b);
+    bs_country_flags(a, b);
+    CHECK(g_pair_calls == n + 2);                   /* nothing outside a tick */
+    bs_tick_orig = pair_body;
+    bs_tick(NULL, NULL);
+    g_pair_bias = 800;
+    bs_tick(NULL, NULL);                            /* new tick: fresh values */
+    uint64_t hits, misses, bypasses;
+    bs_pair_counts(&hits, &misses, &bypasses);
+    CHECK(hits == 2 && misses == 4 && bypasses == 4);
+}
+
+static uint64_t g_damage_calls, g_damage_bias;
+static void fake_damage(void *ship, uint64_t *io, const uint64_t *ctx, uint64_t key,
+                        void *weapon) {
+    g_damage_calls++;
+    const uint64_t *a = (const uint64_t *)ctx[11];
+    for (int i = 0; i < 7; i++)
+        io[i] = io[i] * 3 + ctx[i] + key + (uint64_t)ship + (uint64_t)weapon + g_damage_bias +
+                (a && key >> 32 & 1 ? a[0] : 0);
+}
+
+static uint64_t g_table[6], g_ctx[14];
+static void damage_case(uint64_t key, uint64_t seed, bool expect_call) {
+    uint64_t got[14], want[14];
+    for (int i = 0; i < 14; i++) got[i] = want[i] = seed + (uint64_t)i;
+    fake_damage((void *)8, want, g_ctx, key, (void *)16);
+    const uint64_t n = g_damage_calls;
+    bs_damage((void *)8, got, g_ctx, key, (void *)16);
+    CHECK(!memcmp(got, want, sizeof got));          /* 0x38..0x6f untouched */
+    CHECK((g_damage_calls != n) == expect_call);
+}
+
+static uint64_t damage_body(void *state, void *cmd) {
+    (void)state; (void)cmd;
+    const uint64_t key = 1ull << 32 | 77;
+    g_ctx[11] = (uint64_t)g_table;
+    damage_case(key, 100, true);
+    damage_case(key, 100, false);
+    damage_case(key, 200, true);                    /* other input values */
+    g_ctx[2]++;
+    damage_case(key, 200, true);                    /* context rebuilt in place */
+    g_table[0]++;
+    damage_case(key, 200, true);                    /* a selected table word */
+    g_table[5]++;
+    damage_case(key, 200, false);                   /* an unselected one */
+    damage_case(key + 1, 200, true);
+    return 0;
+}
+
+static uint64_t damage_shadowed(void *state, void *cmd) {
+    (void)state; (void)cmd;
+    g_ctx[11] = 0;
+    damage_case(5, 1, true);
+    damage_case(5, 1, true);
+    uint64_t io[14] = { 1, 2, 3, 4, 5, 6, 7 };      /* the inputs of the hit */
+    g_damage_bias = 1;                              /* same key, new answer */
+    bs_damage((void *)8, io, g_ctx, 5, (void *)16);
+    g_damage_bias = 0;
+    return 0;
+}
+
+static void test_damage(void) {
+    bs_damage_orig = fake_damage;
+    damage_case(5, 1, true);
+    damage_case(5, 1, true);                        /* nothing outside a tick */
+    bs_tick_orig = damage_body;
+    bs_tick(NULL, NULL);
+    bs_tick(NULL, NULL);                            /* new tick: misses again */
+    uint64_t hits, misses, bad;
+    bs_damage_counts(&hits, &misses, &bad);
+    CHECK(hits == 4 && misses == 10 && bad == 0);
+    bs_damage_shadow = true;
+    bs_tick_orig = damage_shadowed;
+    bs_tick(NULL, NULL);
+    bs_damage_counts(&hits, &misses, &bad);
+    CHECK(bad > 0);
+    bs_damage_shadow = false;
+}
+
+static uint32_t g_cut_index;
+static uint32_t fake_is_last(uint32_t i) { g_cut_index = i; return i == 3; }
+static uint64_t g_poll_args;
+static uint64_t fake_poll(uint64_t a, uint64_t b) { g_poll_args = a * 100 + b; return 9; }
+
+static void test_poll_cut(void) {
+    bs_deadline_is_last = fake_is_last;
+    bs_deadline_next = (void *)fake_poll;
+    for (uint64_t i = 0; i < 6; i++) {
+        register uint64_t x0 __asm__("x0") = 7;
+        register uint64_t x1 __asm__("x1") = i;
+        register uint64_t x20 __asm__("x20") = i;
+        register uint64_t x21 __asm__("x21") = 16;
+        __asm__ volatile("bl _bs_poll_cut_thunk"
+                         : "+r"(x0), "+r"(x1), "+r"(x20), "+r"(x21) :
+                         : "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+                           "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory", "cc");
+        CHECK(x0 == 9 && g_poll_args == 700 + i && g_cut_index == i);
+        CHECK(x21 == (i == 3 ? 4u : 16u) && x20 == i);
+    }
+}
+
 int main(void) {
     open_game();
     test_sin();
@@ -457,6 +747,11 @@ int main(void) {
     test_target_copy();
     test_park();
     test_prefetch();
+    test_chunk();
+    test_target_memo();
+    test_pair();
+    test_damage();
+    test_poll_cut();
     printf("test_perf: %s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
     return failures != 0;
 }

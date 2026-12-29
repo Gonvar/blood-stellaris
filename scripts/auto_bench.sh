@@ -19,6 +19,12 @@ usage: auto_bench.sh [--save TITLE] [--mode probe|active|turbo] [--hz N]
                      [--mesh-sort|--no-mesh-sort] [--mesh-lod] [--mesh-census]
                      [--gl-single-data|--no-gl-single-data] [--gl-mt]
                      [--no-idle-sleep|--allow-idle-sleep]
+                     [--chunk-opt|--no-chunk-opt] [--ship-chunk N]
+                     [--target-memo|--target-memo-shadow]
+                     [--country-pair-memo|--no-country-pair-memo]
+                     [--damage-memo|--damage-memo-shadow]
+                     [--deadline-cut|--no-deadline-cut]
+                     [--sim-share F] [--prefer fps|speed]
   --save PATH      save to load, relative to the user dir (.sav optional)
   --mode M         probe (vanilla behaviour, default) | active | turbo
   --hz N           mid-tick render rate (launcher default if omitted)
@@ -48,9 +54,12 @@ while [ $# -gt 0 ]; do
         --gl-orphan|--no-gl-orphan|--gl-vbo-ring|--no-target-copy|--target-copy|\
         --cursor-dedup|--no-cursor-dedup|--adaptive-lod|\
         --mesh-sort|--no-mesh-sort|--mesh-lod|--mesh-census|--gl-single-data|\
-        --no-gl-single-data|--gl-mt|--no-idle-sleep|--allow-idle-sleep)
+        --no-gl-single-data|--gl-mt|--no-idle-sleep|--allow-idle-sleep|\
+        --chunk-opt|--no-chunk-opt|--target-memo|--target-memo-shadow|\
+        --country-pair-memo|--no-country-pair-memo|--damage-memo|--damage-memo-shadow|\
+        --deadline-cut|--no-deadline-cut)
             extra+=("$1") ;;
-        --target-fps|--warp-min|--warp-max|--threads)
+        --target-fps|--warp-min|--warp-max|--threads|--ship-chunk|--sim-share|--prefer)
             [ $# -ge 2 ] || { usage >&2; exit 2; }
             extra+=("$1" "$2")
             shift ;;
@@ -238,5 +247,5 @@ fi
 echo "--- counters when the command fired"
 new_log | grep -E 'stats\(auto_cmd\)' | sed 's/^.*] /  /' || true
 echo "--- counters at exit"
-new_log | grep -E '(stats|fps|warp|gl_opt|cursor|mesh_opt|idle_sleep)\(exit\)|gl_mt\(init\)' | sed 's/^.*] /  /' ||
+new_log | grep -E '(stats|fps|warp|gl_opt|cursor|mesh_opt|idle_sleep|chunk_opt|target_memo|country_pair_memo|damage_memo|governor)\(exit\)|gl_mt\(init\)' | sed 's/^.*] /  /' ||
     { echo "  (no exit stats; last periodic:)"; new_log | grep 'stats(periodic)' | tail -n 5; }

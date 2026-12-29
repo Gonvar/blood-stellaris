@@ -170,3 +170,25 @@ _bs_weapon_prefetch_thunk:
 1:  adrp    x16, _bs_weapon_orig@PAGE
     ldr     x16, [x16, _bs_weapon_orig@PAGEOFF]
     br      x16
+
+// ---- deadline cut, at the BL +0x971154 (event poll before each inline tick) --
+// The tick loop's w20 is the index of the tick about to run, w21 its limit.
+// w21 = w20 + 1 makes that tick the last of the frame. x0/x1 go to the poll.
+    .globl _bs_poll_cut_thunk
+    .private_extern _bs_poll_cut_thunk
+    .p2align 4
+_bs_poll_cut_thunk:
+    stp     x29, x30, [sp, #-32]!
+    mov     x29, sp
+    stp     x0, x1, [sp, #16]
+    mov     w0, w20
+    adrp    x16, _bs_deadline_is_last@PAGE
+    ldr     x16, [x16, _bs_deadline_is_last@PAGEOFF]
+    blr     x16
+    cbz     w0, 1f
+    add     w21, w20, #1
+1:  ldp     x0, x1, [sp, #16]
+    ldp     x29, x30, [sp], #32
+    adrp    x16, _bs_deadline_next@PAGE
+    ldr     x16, [x16, _bs_deadline_next@PAGEOFF]
+    br      x16

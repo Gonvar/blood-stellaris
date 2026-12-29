@@ -44,6 +44,12 @@ static const site WARP_SITES[] = {
     { 0x9737f4, 0x10, 0x9d5863ab06f371f4ull },     /* fps cap reads gfx+0xd0 */
 };
 static const site EVENT_SITES[] = { { 0x971140, 0x1c, 0xfd6dd55c911fff3full } };
+/* The cut also rewrites the loop limit: verify the whole loop and its setup. */
+static const site DEADLINE_SITES[] = {
+    { 0x9710e4, 0x78, 0x77286506a0eb84edull },     /* tick loop body */
+    { 0x971054, 0x30, 0xf04aac80aaaeae93ull },     /* sets w20's limit, w21 */
+    { 0x971140, 0x1c, 0xfd6dd55c911fff3full },
+};
 static const site VSYNC_SITES[] = { { 0x26c5760, 0x80, 0x15f95e71dfb019a7ull } };
 /* CGameIdler::Idle's frame limiter, and the save task's 1 ms completion poll. */
 static const site LIMITER_SITES[] = { { 0x7ac178, 0x54, 0x26bf0fbeee98139bull } };
@@ -79,7 +85,15 @@ static struct {
     bool limiter_live, save_wait_live, running_fastest;
     uint64_t state_time, sleep_skipped, sleep_passed, save_waits, save_wait_ticks;
     bool (*app_active)(void);
+    /* deadline cut and sim share */
+    bool deadline, deadline_live, speed_first, warping;
+    double share_min;
+    uint64_t cut_budget, turn_start, tick_ema, tick_nested, share_interval;
+    int32_t share_saved;
+    uint64_t deadline_cuts, warp_frames, warp_ticks, n1_frames, share_frames;
 } V;
+
+bool bs_share_active;
 
 static bs_fps g_fps;
 
@@ -112,6 +126,12 @@ void bs_play_config(void) {
     V.fps_on = env_long("BS_FPS", 1) != 0;
     V.force_present = env_long("BS_FORCE_PRESENT", 1) != 0;
     V.no_idle_sleep = env_long("BS_NO_IDLE_SLEEP", 0) == 1;
+    V.deadline = V.target_fps && env_long("BS_DEADLINE_CUT", 0) == 1;
+    const char *share = getenv("BS_SIM_SHARE_MIN");
+    const double s = V.target_fps && share && *share ? strtod(share, NULL) : 0;
+    V.share_min = !(s > 0) ? 0 : s > 0.9 ? 0.9 : s;
+    const char *prefer = getenv("BS_PREFER");
+    V.speed_first = prefer && strcmp(prefer, "speed") == 0;
 }
 
 uint32_t bs_play_target_fps(void) { return V.target_fps; }
@@ -129,6 +149,10 @@ bool bs_gov_start(const bs_warp_api *api, uint32_t target_fps, uint32_t min_n,
     V.ticks_per_turn = ticks_per_turn;
     V.cnt_hz = cnt_hz;
     V.budget = cnt_hz / (target_fps ? target_fps : 1);
+    V.cut_budget = V.speed_first ? V.budget * 4 / 3 : V.budget;
+    V.max_n = max_n;
+    V.warping = V.deadline_live = bs_share_active = false;
+    V.tick_ema = 0;
     V.current_n = 1;
     V.prev_now = V.render_ema = V.nested_render = V.outer_render = 0;
     V.idle_paused = V.idle_speed = V.idle_mp = V.no_tick = 0;
@@ -170,6 +194,7 @@ void bs_gov_before_turn(const uint8_t *idler, uint64_t now) {
         else if (multi) V.idle_mp++;
         else V.idle_speed++;
         V.prev_now = 0;             /* the next sample starts afresh */
+        V.warping = false;
         n = V.api.update(V.handle, 0, 0, speed == SPEED_FASTEST, paused, !multi);
     } else {
         const uint64_t interval = now - V.prev_now;
@@ -193,7 +218,7 @@ void bs_gov_before_turn(const uint8_t *idler, uint64_t now) {
     }
     if (!n || (V.api.trap_code && V.api.trap_code() != 0)) {
         say("warp: Blood trapped, restoring ticks_per_turn 1");
-        V.gov_live = false;
+        V.gov_live = V.warping = false;
         V.current_n = 1;
         *V.ticks_per_turn = 1;
         return;
@@ -203,6 +228,10 @@ void bs_gov_before_turn(const uint8_t *idler, uint64_t now) {
         say("warp: ticks_per_turn was %d (console?), the governor overrides it",
             *V.ticks_per_turn);
     }
+    V.warping = speed == SPEED_FASTEST && !paused && !multi;
+    /* Deadline batching: the loop limit is high and the cut ends the batch.
+     * Below 2 the game's loop neither calls the cut nor runs ticks inline. */
+    if (V.warping && V.deadline_live) n = V.max_n < 2 ? 2 : V.max_n;
     V.current_n = n;
     *V.ticks_per_turn = (int32_t)n;
 }
@@ -211,8 +240,87 @@ typedef uint64_t (*turn_fn)(void *idler, float dt);
 static turn_fn turn_orig;
 
 static uint64_t turn_detour(void *idler, float dt) {
-    if (pthread_main_np()) bs_gov_before_turn(idler, cntvct());
-    return turn_orig(idler, dt);
+    if (!pthread_main_np()) return turn_orig(idler, dt);
+    V.turn_start = cntvct();
+    bs_gov_before_turn(idler, V.turn_start);
+    const uint64_t before = atomic_load_explicit(&bs_sim_tick, memory_order_relaxed);
+    const uint64_t r = turn_orig(idler, dt);
+    const uint64_t ran = atomic_load_explicit(&bs_sim_tick, memory_order_relaxed) - before;
+    if (V.warping && ran) {
+        V.warp_frames++;
+        V.warp_ticks += ran;
+        V.n1_frames += ran == 1;
+    }
+    return r;
+}
+
+/* ---- deadline cut and sim share ------------------------------------------ */
+
+bool bs_deadline_last(uint32_t index, uint32_t max_n, uint64_t elapsed, uint64_t tick_ema,
+                      uint64_t render_ema, uint64_t budget) {
+    /* This tick and one more, plus the render, must still fit the frame. */
+    return index + 1 >= max_n || elapsed + 2 * tick_ema + render_ema > budget;
+}
+
+/* Called by bs_poll_cut_thunk before each inline tick. */
+uint32_t bs_tick_is_last(uint32_t index) {
+    if (!V.deadline_live || !V.warping) return 0;
+    const uint64_t now = cntvct();
+    /* The frame began at the last present; without a recent one (hidden
+     * window, loading), at the start of this turn. */
+    const uint64_t start = V.last_present && now - V.last_present < 8 * V.budget
+                               ? V.last_present : V.turn_start;
+    if (!bs_deadline_last(index, V.current_n, now - start, V.tick_ema, V.render_ema,
+                          V.cut_budget))
+        return 0;
+    if (index + 1 < V.current_n) V.deadline_cuts++;
+    return 1;
+}
+
+uint64_t bs_share_interval(uint64_t budget, uint64_t render_ema, double share) {
+    const uint64_t rest = budget > render_ema ? budget - render_ema : 0;
+    const uint64_t min = (uint64_t)((double)render_ema * share / (1 - share));
+    return rest > min ? rest : min;
+}
+
+/* The pump only draws while ticks_per_turn is 1. The tick loop reads it only
+ * between ticks, so lend it that value for the length of one heavy tick. */
+static void tick_enter(void) {
+    if (!pthread_main_np()) return;
+    V.tick_nested = V.nested_render;
+    if (V.share_min <= 0 || !V.gov_live || !V.warping || *V.ticks_per_turn < 2 ||
+        V.tick_ema + V.render_ema <= V.cut_budget)
+        return;
+    V.share_interval = bs_share_interval(V.cut_budget, V.render_ema, V.share_min);
+    V.share_saved = *V.ticks_per_turn;
+    *V.ticks_per_turn = 1;
+    bs_share_active = true;
+}
+
+static void tick_exit(uint64_t elapsed) {
+    if (!pthread_main_np()) return;
+    if (bs_share_active) {
+        *V.ticks_per_turn = V.share_saved;
+        bs_share_active = false;
+    }
+    const uint64_t nested = V.nested_render - V.tick_nested;
+    const uint64_t cost = elapsed > nested ? elapsed - nested : 0;
+    V.tick_ema = V.tick_ema ? (V.tick_ema * 3 + cost) / 4 : cost;
+}
+
+bool bs_play_share_gate(void) { return cntvct() - V.last_present >= V.share_interval; }
+
+void bs_play_test_deadline(uint32_t max_n, double share, uint64_t tick_ema,
+                           uint64_t render_ema) {
+    V.deadline = V.deadline_live = true;
+    V.max_n = max_n;
+    V.share_min = share;
+    V.tick_ema = tick_ema;
+    V.render_ema = render_ema;
+    V.last_present = 0;
+    V.turn_start = cntvct();
+    bs_tick_enter_hook = tick_enter;
+    bs_tick_exit_hook = tick_exit;
 }
 
 /* ---- idle sleep ---------------------------------------------------------- */
@@ -284,8 +392,8 @@ void bs_play_render(bs_render_fn orig, void *idler, uint64_t run_sim) {
     const uint64_t t0 = cntvct();
     /* A batch iteration is most of a frame: without this, the game's own fps cap
      * can reject it by a hair and show only every second batch. */
-    if (V.force_present && (uint32_t)run_sim && V.current_n >= 2 &&
-        t0 - V.last_present >= V.budget / 2) {
+    if (V.force_present && (bs_share_active ||
+        ((uint32_t)run_sim && V.current_n >= 2 && t0 - V.last_present >= V.budget / 2))) {
         uint8_t *gfx;
         memcpy(&gfx, (const uint8_t *)idler + IDLER_GFX, sizeof gfx);
         if (gfx) {
@@ -316,6 +424,7 @@ static void present_detour(void *gfx) {
     if (swaps) {
         const uint64_t now = cntvct();
         V.presents++;
+        V.share_frames += bs_share_active;
         V.last_present = now;
         bs_fps_frame(&g_fps, now);
         bs_gl_frame(&g_fps, now, V.game_paused);
@@ -331,7 +440,7 @@ static poll_fn poll_orig;
 /* Only the call between batched ticks; its result is unused there. */
 static uint64_t poll_detour(void *app, void *idler) {
     const uint64_t now = cntvct();
-    if (now - V.last_poll < V.cnt_hz * EVENT_POLL_MS / 1000u) {
+    if (V.coalesce && now - V.last_poll < V.cnt_hz * EVENT_POLL_MS / 1000u) {
         V.polls_skipped++;
         return 0;
     }
@@ -442,10 +551,25 @@ void bs_play_setup(const bs_image_info *img, void *blood, bool builtin_hooks,
                                   COUNT_OF(PRESENT_SITES), (void *)present_detour,
                                   &present_orig);
     if (V.target_fps) setup_governor(blood);
-    if (V.coalesce)
+    if (V.deadline && V.gov_live) {
+        /* One hook at +0x971154 does both: the thunk ends in the coalescer. */
+        bs_deadline_is_last = bs_tick_is_last;
+        bs_deadline_next = (void *)poll_detour;
+        V.deadline_live = call_patch("deadline_cut", 0x971154, DEADLINE_SITES,
+                                     COUNT_OF(DEADLINE_SITES), (void *)bs_poll_cut_thunk,
+                                     &poll_orig);
+        V.events_live = V.deadline_live && V.coalesce;
+    } else if (V.coalesce)
         V.events_live = call_patch("event_coalesce", 0x971154, EVENT_SITES,
                                    COUNT_OF(EVENT_SITES), (void *)poll_detour,
                                    &poll_orig);
+    if (V.gov_live && (V.deadline_live || V.share_min > 0)) {
+        bs_tick_enter_hook = tick_enter;
+        bs_tick_exit_hook = tick_exit;
+        say("governor: deadline_cut=%d sim_share_min=%.2f prefer=%s budget_ms=%.2f",
+            V.deadline_live, V.share_min, V.speed_first ? "speed" : "fps",
+            (double)V.cut_budget * 1e3 / (double)V.cnt_hz);
+    }
     if (V.no_idle_sleep) {
         V.app_active = app_is_active;
         V.limiter_live = call_patch("idle_limiter", 0x7ac1c8, LIMITER_SITES,
@@ -500,6 +624,11 @@ void bs_play_log_stats(const char *why) {
         say("warp(%s) idle_paused=%llu idle_speed=%llu idle_mp=%llu no_tick=%llu", why,
             (unsigned long long)V.idle_paused, (unsigned long long)V.idle_speed,
             (unsigned long long)V.idle_mp, (unsigned long long)V.no_tick);
+    if (V.handle)
+        say("governor(%s) deadline_cuts=%llu ticks_per_frame_avg=%.2f true_n1_frames=%llu "
+            "sim_share_frames=%llu", why, (unsigned long long)V.deadline_cuts,
+            V.warp_frames ? (double)V.warp_ticks / (double)V.warp_frames : 0.0,
+            (unsigned long long)V.n1_frames, (unsigned long long)V.share_frames);
     if (V.limiter_live || V.save_wait_live)
         say("idle_sleep(%s) skipped=%llu passed=%llu save_wait_sleeps=%llu "
             "save_wait_ms=%.1f", why, (unsigned long long)V.sleep_skipped,
@@ -511,7 +640,7 @@ void bs_play_log_stats(const char *why) {
 }
 
 void bs_play_shutdown(void) {
-    V.gov_live = false;
+    V.gov_live = V.warping = bs_share_active = false;
     if (V.handle) V.api.free(V.handle);
     V.handle = 0;
 }

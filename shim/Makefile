@@ -6,7 +6,7 @@ TESTS   := test_hook test_perf test_play test_mesh test_target libblood_stub.dyl
 PLAY    := play.c fps_meter.c gl_opt.c
 MESH    := mesh_opt.c
 LIBS    := -lobjc
-PERF    := perf_kernels.c perf_thunks.S
+PERF    := perf_kernels.c battle_opt.c perf_thunks.S
 
 all: $(DYLIB)
 

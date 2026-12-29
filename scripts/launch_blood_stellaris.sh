@@ -19,6 +19,12 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                                  [--mesh-census] [--gl-mt]
                                  [--gl-single-data|--no-gl-single-data]
                                  [--no-idle-sleep|--allow-idle-sleep]
+                                 [--chunk-opt|--no-chunk-opt] [--ship-chunk N]
+                                 [--target-memo|--target-memo-shadow]
+                                 [--country-pair-memo|--no-country-pair-memo]
+                                 [--damage-memo|--damage-memo-shadow]
+                                 [--deadline-cut|--no-deadline-cut]
+                                 [--sim-share F] [--prefer fps|speed]
                                  [-- game args...]
   --vanilla   no injection at all
   --probe     hook and count, every call passes through (default)
@@ -51,6 +57,7 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
   --play60         --active --hz 60 --target-fps 60 --coalesce-events --no-vsync
                    --phase2 --gl-orphan --no-target-copy --cursor-dedup
                    --gl-single-data --mesh-sort --no-idle-sleep
+                   --chunk-opt --country-pair-memo --damage-memo --deadline-cut
                    and BS_GL_ORPHAN_ALL=1
                    A BS_* variable set to 0 still wins, e.g. BS_GL_ORPHAN=0
   --gl-orphan      orphan the trail/particle vertex buffers before each upload
@@ -74,6 +81,22 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                    game and time the save wait (BS_NO_IDLE_SLEEP=1)
   --no-mesh-sort / --no-gl-single-data / --allow-idle-sleep
                    leave that patch out, also from --play60
+  --chunk-opt      ship-update jobs of 16 ships instead of ~450 (BS_CHUNK_OPT=1;
+              --ship-chunk N / BS_SHIP_CHUNK)
+  --target-memo    per-tick target-data memo, fill runs serially
+              (BS_TARGET_MEMO=1); opt-in until shadow runs show 0 mismatches
+  --target-memo-shadow  compare the memo with the original, change nothing
+              (BS_TARGET_MEMO_SHADOW=1; wins over --target-memo)
+  --country-pair-memo  per-tick country-pair flags (BS_COUNTRY_PAIR_MEMO=1)
+  --damage-memo    per-thread weapon damage memo (BS_DAMAGE_MEMO=1;
+              --damage-memo-shadow / BS_DAMAGE_MEMO_SHADOW=1 only compares)
+  --deadline-cut   end each tick batch when the frame budget is spent, down to
+              one tick (BS_DEADLINE_CUT=1; needs --target-fps)
+  --sim-share F    let heavy ticks draw frames, sim share at least F, 0-0.9
+              (BS_SIM_SHARE_MIN; default 0 = off)
+  --prefer P       fps: 1/target budget (default); speed: 4/3 of it (BS_PREFER)
+  --no-chunk-opt / --no-country-pair-memo / --no-deadline-cut
+                   leave that patch out, also from --play60
   --threads N      pass threads=N to the game (job worker count, 1-64)
   (none of the patches work with --vanilla)
 Rendered FPS is logged as fps(periodic)/fps(exit) in every injected mode.
@@ -91,6 +114,10 @@ orphan="${BS_GL_ORPHAN:-0}" ring="${BS_GL_VBO_RING:-0}" nocopy="${BS_NO_TARGET_C
 cursor="${BS_CURSOR_DEDUP:-0}" lod="${BS_ADAPTIVE_LOD:-0}"
 orphan_all="${BS_GL_ORPHAN_ALL:-0}" single="${BS_GL_SINGLE_DATA:-0}" glmt="${BS_GL_MT:-0}"
 msort="${BS_MESH_SORT:-0}" mlod="${BS_MESH_LOD:-0}" census="${BS_MESH_CENSUS:-0}" nosleep="${BS_NO_IDLE_SLEEP:-0}"
+chunk="${BS_CHUNK_OPT:-0}" schunk="${BS_SHIP_CHUNK:-16}" tmemo="${BS_TARGET_MEMO:-0}"
+tshadow="${BS_TARGET_MEMO_SHADOW:-0}" pmemo="${BS_COUNTRY_PAIR_MEMO:-0}" dmemo="${BS_DAMAGE_MEMO:-0}"
+dshadow="${BS_DAMAGE_MEMO_SHADOW:-0}" deadline="${BS_DEADLINE_CUT:-0}" share="${BS_SIM_SHARE_MIN:-0}"
+prefer="${BS_PREFER:-fps}" no_chunk=0 no_pmemo=0 no_deadline=0
 threads="" no_orphan=0 keep_copy=0 no_cursor=0 no_msort=0 no_single=0 keep_sleep=0
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -138,7 +165,22 @@ while [ $# -gt 0 ]; do
                   orphan="${BS_GL_ORPHAN:-1}" nocopy="${BS_NO_TARGET_COPY:-1}"
                   cursor="${BS_CURSOR_DEDUP:-1}"
                   orphan_all="${BS_GL_ORPHAN_ALL:-1}" single="${BS_GL_SINGLE_DATA:-1}"
-                  msort="${BS_MESH_SORT:-1}" nosleep="${BS_NO_IDLE_SLEEP:-1}" ;;
+                  msort="${BS_MESH_SORT:-1}" nosleep="${BS_NO_IDLE_SLEEP:-1}"
+                  chunk="${BS_CHUNK_OPT:-1}" pmemo="${BS_COUNTRY_PAIR_MEMO:-1}"
+                  dmemo="${BS_DAMAGE_MEMO:-1}" deadline="${BS_DEADLINE_CUT:-1}" ;;
+        --chunk-opt) chunk=1 ;;
+        --no-chunk-opt) no_chunk=1 ;;
+        --ship-chunk) [ $# -ge 2 ] || { usage >&2; exit 2; }; schunk="$2"; shift ;;
+        --target-memo) tmemo=1 ;;
+        --target-memo-shadow) tshadow=1 ;;
+        --country-pair-memo) pmemo=1 ;;
+        --no-country-pair-memo) no_pmemo=1 ;;
+        --damage-memo) dmemo=1 ;;
+        --damage-memo-shadow) dshadow=1 ;;
+        --deadline-cut) deadline=1 ;;
+        --no-deadline-cut) no_deadline=1 ;;
+        --sim-share) [ $# -ge 2 ] || { usage >&2; exit 2; }; share="$2"; shift ;;
+        --prefer) [ $# -ge 2 ] || { usage >&2; exit 2; }; prefer="$2"; shift ;;
         --auto-cmd) [ $# -ge 2 ] || { usage >&2; exit 2; }; auto="$2"; shift ;;
         -h|--help) usage; exit 0 ;;
         --) shift; break ;;
@@ -152,6 +194,14 @@ done
 [ "$no_msort" = 0 ] || msort=0
 [ "$no_single" = 0 ] || single=0
 [ "$keep_sleep" = 0 ] || nosleep=0
+[ "$no_chunk" = 0 ] || chunk=0
+[ "$no_pmemo" = 0 ] || pmemo=0
+[ "$no_deadline" = 0 ] || deadline=0
+[[ "$schunk" =~ ^[0-9]{1,5}$ ]] && ((10#$schunk >= 1)) ||
+    { echo "--ship-chunk must be 1-99999" >&2; exit 2; }
+[[ "$share" =~ ^(0|0?\.[0-9]+)$ ]] && awk -v s="$share" 'BEGIN { exit !(s <= 0.9) }' ||
+    { echo "--sim-share must be 0-0.9" >&2; exit 2; }
+case "$prefer" in fps|speed) ;; *) echo "--prefer must be fps or speed" >&2; exit 2 ;; esac
 [ -z "$threads" ] || { [[ "$threads" =~ ^[0-9]{1,2}$ ]] && ((10#$threads >= 1 && 10#$threads <= 64)); } ||
     { echo "--threads must be 1-64" >&2; exit 2; }
 [[ "$hz" =~ ^[0-9]{1,4}$ ]] && ((10#$hz >= 4 && 10#$hz <= 1000)) ||
@@ -192,7 +242,7 @@ args=(-gdpr-compliant "$@")
 
 if [ "$mode" = vanilla ]; then
     [ -z "$auto" ] || { echo "--auto-cmd/BS_AUTO_CMD needs the shim; use --probe" >&2; exit 2; }
-    case "$worker$math$prefetch$opinion$novsync$coalesce$orphan$ring$nocopy$cursor$lod$orphan_all$single$glmt$msort$mlod$census$nosleep${target#0}" in
+    case "$worker$math$prefetch$opinion$novsync$coalesce$orphan$ring$nocopy$cursor$lod$orphan_all$single$glmt$msort$mlod$census$nosleep$chunk$tmemo$tshadow$pmemo$dmemo$dshadow$deadline${share#0}${target#0}" in
         *[1-9]*) echo "performance patches need the shim; use --probe or --turbo" >&2; exit 2 ;;
     esac
     unset DYLD_INSERT_LIBRARIES
@@ -213,6 +263,10 @@ export BS_GL_ORPHAN="$orphan" BS_GL_VBO_RING="$ring" BS_NO_TARGET_COPY="$nocopy"
 export BS_CURSOR_DEDUP="$cursor" BS_ADAPTIVE_LOD="$lod"
 export BS_GL_ORPHAN_ALL="$orphan_all" BS_GL_SINGLE_DATA="$single" BS_GL_MT="$glmt"
 export BS_MESH_SORT="$msort" BS_MESH_LOD="$mlod" BS_MESH_CENSUS="$census" BS_NO_IDLE_SLEEP="$nosleep"
+export BS_CHUNK_OPT="$chunk" BS_SHIP_CHUNK="$schunk" BS_COUNTRY_PAIR_MEMO="$pmemo"
+export BS_TARGET_MEMO="$tmemo" BS_TARGET_MEMO_SHADOW="$tshadow"
+export BS_DAMAGE_MEMO="$dmemo" BS_DAMAGE_MEMO_SHADOW="$dshadow"
+export BS_DEADLINE_CUT="$deadline" BS_SIM_SHARE_MIN="$share" BS_PREFER="$prefer"
 if [ "$check" = 1 ]; then export BS_DRY_RUN=1; else unset BS_DRY_RUN; fi
 unset BS_SKIP_UUID_CHECK
 

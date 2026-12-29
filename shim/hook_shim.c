@@ -500,6 +500,13 @@ static bool gate_detour(void *idler, double slack_sec) {
         return due;
     }
     g_gate_calls++;
+    if (__builtin_expect(bs_share_active, 0)) {
+        /* A heavy tick under sim share: the governor paces the pump, not Blood. */
+        maybe_terminate();
+        const bool due = bs_play_share_gate();
+        if (due) count(&gate_slot->passed);
+        return due;
+    }
     if (__builtin_expect(ticks_now() < g_gate_next_ticks, 1)) {
         g_gate_fast_skips++;
         return false;

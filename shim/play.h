@@ -14,6 +14,11 @@
  *   BS_NO_IDLE_SLEEP    1 = skip Idle's frame-limiter sleep in an unpaused,
  *                       frontmost, fastest-speed game; time (never skip) the
  *                       save task's completion poll
+ *   BS_DEADLINE_CUT     1 = ticks_per_turn = MAX_N while warping, and end the
+ *                       batch before the tick that would miss the frame
+ *   BS_PREFER           fps (default: 1/BS_TARGET_FPS budget) | speed (4/3 of it)
+ *   BS_SIM_SHARE_MIN    0 (off) .. 0.9: in ticks too heavy for one frame, let
+ *                       the mid-tick pump draw, giving the sim at least this share
  */
 #ifndef BS_PLAY_H
 #define BS_PLAY_H
@@ -41,6 +46,24 @@ void bs_play_render(bs_render_fn orig, void *idler, uint64_t run_sim);
 void bs_play_reset_fps(void);
 void bs_play_log_stats(const char *why);
 void bs_play_shutdown(void);
+
+/* ---- sim share ----------------------------------------------------------- */
+
+/* True inside a tick whose mid-tick pump the governor opened (main thread). */
+extern bool bs_share_active;
+/* The redraw gate's answer while bs_share_active. */
+bool bs_play_share_gate(void);
+
+/* ---- deadline governor, exposed for the unit tests ----------------------- */
+
+/* Is tick `index` the frame's last? Times in cntvct units. */
+bool bs_deadline_last(uint32_t index, uint32_t max_n, uint64_t elapsed, uint64_t tick_ema,
+                      uint64_t render_ema, uint64_t budget);
+uint64_t bs_share_interval(uint64_t budget, uint64_t render_ema, double share);
+/* After bs_gov_start: switch both features on with fixed estimates. */
+void bs_play_test_deadline(uint32_t max_n, double share, uint64_t tick_ema,
+                           uint64_t render_ema);
+uint32_t bs_tick_is_last(uint32_t index);
 
 /* ---- idle sleep, exposed for the unit tests ------------------------------ */
 

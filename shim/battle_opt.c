@@ -1,0 +1,335 @@
+/*
+ * Phase 4B battle-sim kernels (docs/opus_60fps_armada_plan.md section 5, A1-A4).
+ * Hook bodies only; perf_kernels.c verifies the game bytes and installs them.
+ */
+#include <stdlib.h>
+#include <string.h>
+
+#include "perf.h"
+
+typedef _Atomic uint64_t a64;
+#define LOAD(c) atomic_load_explicit(&(c), memory_order_relaxed)
+#define SET(c, v) atomic_store_explicit(&(c), (v), memory_order_relaxed)
+#define COUNT(c) atomic_fetch_add_explicit(&(c), 1, memory_order_relaxed)
+#define BUMP(c) SET(c, LOAD(c) + 1)     /* single-writer (per-thread) counter */
+
+/* 0 = no tick is running, so nothing may be memoised. */
+static inline uint64_t tick_now(void) {
+    if (atomic_load_explicit(&bs_tick_depth, memory_order_acquire) <= 0) return 0;
+    return atomic_load_explicit(&bs_sim_tick, memory_order_acquire);
+}
+
+static inline uint64_t mix(uint64_t x) { return x * 0x9E3779B97F4A7C15ull; }
+
+/* ---- per-thread state: counters and the damage cache --------------------- */
+
+enum { T_HIT, T_MISS, T_OK, T_BAD, D_HIT, D_MISS, D_BAD, N_COUNTERS };
+
+#define DMG_WAYS 128
+#define DMG_IO 7                /* quadwords +0x12deb2c rewrites at x1 */
+#define DMG_IO_FRAME 14         /* the caller's whole 0x70-byte buffer */
+#define DMG_KEY (5 + DMG_IO + 11 + 6 + 4)
+
+typedef struct { uint64_t key[DMG_KEY], out[DMG_IO]; } dmg_entry;
+
+typedef struct thread_state {
+    struct thread_state *next;
+    a64 n[N_COUNTERS];
+    dmg_entry dmg[DMG_WAYS];
+} thread_state;
+
+static _Atomic(thread_state *) g_threads;
+static __thread thread_state *g_self;
+
+/* Allocated once per thread and never freed: game threads outlive us. */
+static thread_state *self(void) {
+    thread_state *s = g_self;
+    if (__builtin_expect(s != NULL, 1)) return s;
+    s = calloc(1, sizeof *s);
+    if (!s) abort();
+    s->next = atomic_load(&g_threads);
+    while (!atomic_compare_exchange_weak(&g_threads, &s->next, s)) { }
+    return g_self = s;
+}
+
+static uint64_t total(int which) {
+    uint64_t sum = 0;
+    for (thread_state *s = atomic_load(&g_threads); s; s = s->next) sum += LOAD(s->n[which]);
+    return sum;
+}
+
+/* ---- A1: ship-update chunk size ------------------------------------------ */
+
+bs_sched_fn bs_sched_orig;
+int32_t bs_ship_chunk = 16;
+static a64 g_chunk_calls, g_chunk_clamped;
+
+/* out: +0x14 max jobs, +0x18 chunk size. */
+void *bs_ship_sched(void *out, uint64_t begin, uint64_t end, uint64_t mode,
+                    uint64_t max_jobs, const void *pool) {
+    void *r = bs_sched_orig(out, begin, end, mode, max_jobs, pool);
+    int32_t *chunk = (int32_t *)((uint8_t *)out + 0x18);
+    COUNT(g_chunk_calls);
+    if (bs_ship_chunk >= 1 && *chunk > bs_ship_chunk) {
+        *chunk = bs_ship_chunk;
+        COUNT(g_chunk_clamped);
+    }
+    return r;
+}
+
+void bs_chunk_counts(uint64_t *calls, uint64_t *clamped) {
+    *calls = LOAD(g_chunk_calls);
+    *clamped = LOAD(g_chunk_clamped);
+}
+
+/* ---- A2: per-tick target-data memo (+0xd9cc48) --------------------------- */
+
+bs_fill_fn bs_fill_orig;
+bs_index_fn bs_fill_index;
+bs_target_mode bs_target_memo_mode;
+
+#define TGT_BITS 14
+#define REC 64
+typedef struct { _Alignas(64) a64 seq; a64 key, w[2 * REC / 8]; } tgt_slot;
+static tgt_slot g_tgt[1u << TGT_BITS];
+static _Atomic int64_t g_first_diff = -1;
+
+/* Seqlock: workers of one fill may collide on a slot. */
+static bool tgt_load(tgt_slot *s, uint64_t key, uint64_t out[16]) {
+    const uint64_t seq = atomic_load_explicit(&s->seq, memory_order_acquire);
+    if (seq & 1 || LOAD(s->key) != key) return false;
+    for (int i = 0; i < 16; i++) out[i] = LOAD(s->w[i]);
+    atomic_thread_fence(memory_order_acquire);
+    return LOAD(s->seq) == seq;
+}
+
+static void tgt_store(tgt_slot *s, uint64_t key, const uint8_t *ship, const uint8_t *tgt) {
+    uint64_t seq = LOAD(s->seq), w[16];
+    if (seq & 1 || !atomic_compare_exchange_strong_explicit(
+                       &s->seq, &seq, seq + 1, memory_order_acquire, memory_order_relaxed))
+        return;
+    atomic_thread_fence(memory_order_release);
+    memcpy(w, ship, REC);
+    memcpy(w + 8, tgt, REC);
+    SET(s->key, key);
+    for (int i = 0; i < 16; i++) SET(s->w[i], w[i]);
+    atomic_store_explicit(&s->seq, seq + 2, memory_order_release);
+}
+
+/* Write exactly the bytes the original writes. The attacker only matters for
+ * the Manhattan distance at ship +0x30; target +0x38 is kept and the flags at
+ * +0x3c are OR-ed into what is there. */
+static void tgt_apply(uint8_t *ship, uint8_t *tgt, const uint64_t c[16], const int64_t *pos) {
+    const uint8_t *cs = (const uint8_t *)c, *ct = cs + REC;
+    uint64_t x, y;
+    memcpy(&x, cs + 0x10, 8);
+    memcpy(&y, cs + 0x18, 8);
+    uint64_t dx = (uint64_t)pos[0] - x, dy = (uint64_t)pos[1] - y;
+    if ((int64_t)dx < 0) dx = 0 - dx;
+    if ((int64_t)dy < 0) dy = 0 - dy;
+    const uint64_t dist = dx + dy;
+    memcpy(ship, cs, 0x08);
+    memcpy(ship + 0x10, cs + 0x10, 0x2e - 0x10);
+    memcpy(ship + 0x30, &dist, 8);
+    memcpy(ship + 0x38, cs + 0x38, 4);
+    memcpy(tgt, ct, 0x38);
+    uint16_t have, add;
+    memcpy(&have, tgt + 0x3c, 2);
+    memcpy(&add, ct + 0x3c, 2);
+    have |= add;
+    memcpy(tgt + 0x3c, &have, 2);
+}
+
+/* Run the original for one index with empty flags, so that what it leaves is
+ * the ship's own flags; then merge the earlier ones back. */
+static void tgt_miss(const void *closure, int32_t i, tgt_slot *s, uint64_t key,
+                     const uint8_t *ship, uint8_t *tgt) {
+    uint16_t saved, flags;
+    const uint16_t none = 0;
+    memcpy(&saved, tgt + 0x3c, 2);
+    memcpy(tgt + 0x3c, &none, 2);
+    bs_fill_orig(closure, i, i + 1);
+    tgt_store(s, key, ship, tgt);
+    memcpy(&flags, tgt + 0x3c, 2);
+    flags |= saved;
+    memcpy(tgt + 0x3c, &flags, 2);
+}
+
+/* closure: [1] target struct (+0x80 ship records, +0x98 target records),
+ * [2] attacker position, two int64. */
+void bs_target_fill(const void *closure, int32_t begin, int32_t end) {
+    const uint64_t tick = tick_now();
+    if (!tick || !bs_target_memo_mode || begin >= end) {
+        bs_fill_orig(closure, begin, end);
+        return;
+    }
+    const uint8_t *target;
+    const int64_t *pos;
+    uint8_t *ships, *tgts;
+    memcpy(&target, (const uint8_t *)closure + 8, 8);
+    memcpy(&pos, (const uint8_t *)closure + 0x10, 8);
+    memcpy(&ships, target + 0x80, 8);
+    memcpy(&tgts, target + 0x98, 8);
+    thread_state *me = self();
+    const bool shadow = bs_target_memo_mode == BS_TARGET_SHADOW;
+
+    for (int32_t i = begin; i < end; i++) {
+        uint8_t *ship = ships + (size_t)i * REC, *tgt = tgts + (size_t)i * REC;
+        uint32_t id;
+        memcpy(&id, ship + 0x38, 4);
+        const uint64_t key = tick << 32 | id;
+        tgt_slot *s = &g_tgt[mix(id) >> (64 - TGT_BITS)];
+        uint64_t c[16];
+        if (!tgt_load(s, key, c)) {
+            BUMP(me->n[T_MISS]);
+            tgt_miss(closure, i, s, key, ship, tgt);
+            continue;
+        }
+        BUMP(me->n[T_HIT]);
+        if (!shadow) {
+            if (bs_fill_index) bs_fill_index((uint64_t)(int64_t)i);
+            tgt_apply(ship, tgt, c, pos);
+            continue;
+        }
+        uint8_t want[2 * REC];
+        memcpy(want, ship, REC);
+        memcpy(want + REC, tgt, REC);
+        tgt_apply(want, want + REC, c, pos);
+        bs_fill_orig(closure, i, i + 1);
+        int off = 0;
+        while (off < 2 * REC && want[off] == (off < REC ? ship[off] : tgt[off - REC])) off++;
+        if (off == 2 * REC) {
+            BUMP(me->n[T_OK]);
+        } else {
+            BUMP(me->n[T_BAD]);
+            int64_t none = -1;
+            atomic_compare_exchange_strong(&g_first_diff, &none, off);
+        }
+    }
+}
+
+/* The call at +0xd99408. Serial only with the live memo: without it, one thread
+ * would redo the whole fill. */
+void *bs_fill_sched(void *out, uint64_t begin, uint64_t end, uint64_t mode,
+                    uint64_t max_jobs, const void *pool) {
+    void *r = bs_sched_orig(out, begin, end, mode, max_jobs, pool);
+    if (bs_target_memo_mode == BS_TARGET_LIVE && tick_now())
+        *(int32_t *)((uint8_t *)out + 0x14) = 1;
+    return r;
+}
+
+void bs_target_counts(bs_memo_counts *o) {
+    *o = (bs_memo_counts){ total(T_HIT), total(T_MISS), total(T_OK), total(T_BAD),
+                           atomic_load(&g_first_diff) };
+}
+
+/* ---- A3: country-pair flags (+0x13fd20) ---------------------------------- */
+
+bs_pair_fn bs_pair_orig;
+#define PAIR_BITS 14
+/* {a>>3 : 44 | tick low : 20,  b>>3 : 44 | tick high : 4 | flags : 16},
+ * single-copy atomic as LDP/STP (FEAT_LSE2), like the opinion cache. */
+typedef struct { _Alignas(16) uint64_t lo, hi; } pair_slot;
+static pair_slot g_pairs[1u << PAIR_BITS];
+static a64 g_pair_hits, g_pair_misses, g_pair_bypass;
+
+static bool heap_pointer(const void *p) {
+    const uint64_t v = (uint64_t)p;
+    return v && !(v & 7) && !(v >> 47);
+}
+
+uint64_t bs_country_flags(void *a, void *b) {
+    const uint64_t tick = tick_now();
+    if (!tick || !heap_pointer(a) || !heap_pointer(b)) {
+        COUNT(g_pair_bypass);
+        return bs_pair_orig(a, b);
+    }
+    const uint64_t lo = (uint64_t)a >> 3 | (tick & 0xfffff) << 44;
+    const uint64_t hi = (uint64_t)b >> 3 | (tick >> 20 & 0xf) << 44;
+    pair_slot *s = &g_pairs[(mix((uint64_t)a) ^ mix(mix((uint64_t)b))) >> (64 - PAIR_BITS)];
+    uint64_t got_lo, got_hi;
+    __asm__ volatile("ldp %0, %1, [%2]" : "=&r"(got_lo), "=&r"(got_hi) : "r"(s) : "memory");
+    if (got_lo == lo && (got_hi & 0xffffffffffffull) == hi) {
+        COUNT(g_pair_hits);
+        return got_hi >> 48;
+    }
+    const uint64_t r = bs_pair_orig(a, b);
+    __asm__ volatile("stp %0, %1, [%2]" :: "r"(lo), "r"(hi | (r & 0xffff) << 48), "r"(s)
+                     : "memory");
+    COUNT(g_pair_misses);
+    return r;
+}
+
+void bs_pair_counts(uint64_t *hits, uint64_t *misses, uint64_t *bypasses) {
+    *hits = LOAD(g_pair_hits);
+    *misses = LOAD(g_pair_misses);
+    *bypasses = LOAD(g_pair_bypass);
+}
+
+/* ---- A4: damage in weapon scoring (+0x12deb2c) --------------------------- */
+
+bs_damage_fn bs_damage_orig;
+bool bs_damage_shadow;
+
+/*
+ * +0x12deb2c scales the seven values at io in place, so they are inputs too.
+ * Besides ship and weapon modifiers it reads context +0x00..+0x40, and, chosen
+ * by the flag bits of the packed key, words of the two tables at +0x58/+0x60.
+ * All of that is in the key: a rebuilt context at a reused address cannot hit.
+ */
+static void damage_key(uint64_t k[DMG_KEY], uint64_t tick, const void *ship,
+                       const uint64_t *io, const uint64_t *ctx, uint64_t key,
+                       const void *weapon) {
+    static const uint8_t bit_a[6] = { 0, 1, 9, 2, 7, 8 }, bit_b[4] = { 4, 3, 5, 6 };
+    unsigned n = 0;
+    k[n++] = tick;
+    k[n++] = (uint64_t)ship;
+    k[n++] = (uint64_t)ctx;
+    k[n++] = key;
+    k[n++] = (uint64_t)weapon;
+    memcpy(&k[n], io, DMG_IO * 8);
+    n += DMG_IO;
+    memcpy(&k[n], ctx, 9 * 8);
+    n += 9;
+    k[n++] = ctx[0x58 / 8];
+    k[n++] = ctx[0x60 / 8];
+    const uint64_t *a = (const uint64_t *)ctx[0x58 / 8], *b = (const uint64_t *)ctx[0x60 / 8];
+    const unsigned flags = (unsigned)(key >> 32) & 0xffff;
+    for (int i = 0; i < 6; i++) k[n++] = a && flags >> bit_a[i] & 1 ? a[i] : 0;
+    for (int i = 0; i < 4; i++) k[n++] = b && flags >> bit_b[i] & 1 ? b[i] : 0;
+}
+
+void bs_damage(void *ship, uint64_t *io, const uint64_t *ctx, uint64_t key, void *weapon) {
+    const uint64_t tick = tick_now();
+    if (!tick) {
+        bs_damage_orig(ship, io, ctx, key, weapon);
+        return;
+    }
+    uint64_t k[DMG_KEY];
+    damage_key(k, tick, ship, io, ctx, key, weapon);
+    thread_state *me = self();
+    const uint64_t h = mix((uint64_t)ship ^ mix(key ^ mix((uint64_t)weapon)));
+    dmg_entry *e = &me->dmg[h >> (64 - 7)];
+    _Static_assert(DMG_WAYS == 1 << 7, "index width");
+    const bool hit = !memcmp(e->key, k, sizeof k);
+    BUMP(me->n[hit ? D_HIT : D_MISS]);
+    if (hit && !bs_damage_shadow) {
+        memcpy(io, e->out, sizeof e->out);
+        return;
+    }
+    uint64_t rest[DMG_IO_FRAME - DMG_IO];
+    if (bs_damage_shadow) memcpy(rest, io + DMG_IO, sizeof rest);
+    bs_damage_orig(ship, io, ctx, key, weapon);
+    /* Shadow also checks that the other half of the 0x70 bytes is untouched. */
+    if (bs_damage_shadow && (memcmp(rest, io + DMG_IO, sizeof rest) ||
+                             (hit && memcmp(e->out, io, sizeof e->out))))
+        BUMP(me->n[D_BAD]);
+    memcpy(e->key, k, sizeof k);
+    memcpy(e->out, io, sizeof e->out);
+}
+
+void bs_damage_counts(uint64_t *hits, uint64_t *misses, uint64_t *mismatches) {
+    *hits = total(D_HIT);
+    *misses = total(D_MISS);
+    *mismatches = total(D_BAD);
+}

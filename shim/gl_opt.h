@@ -9,7 +9,8 @@
  *   BS_GL_SINGLE_DATA 1 = with BS_GL_ORPHAN, upload one-chunk writes with a
  *                     single glBufferData when the store is that size
  *   BS_GL_MT          1 = CGLEnable(kCGLCEMPEngine) once (experiment)
- *   BS_CURSOR_DEDUP   1 = drop repeated -[NSCursor set] within 100 ms
+ *   BS_CURSOR_DEDUP   1 = drop repeated -[NSCursor set] within
+ *                     BS_CURSOR_WINDOW_MS (default 1000)
  *   BS_ADAPTIVE_LOD   1 = turn trails, then particles, off while p90 > 18 ms
  */
 #ifndef BS_GL_OPT_H

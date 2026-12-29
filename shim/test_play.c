@@ -276,6 +276,7 @@ static void fake_set(id self, SEL cmd) { (void)self; (void)cmd; cursor_sets++; }
 
 static void test_cursor(void) {
     CHECK(!bs_cursor_install());
+    setenv("BS_CURSOR_WINDOW_MS", "100", 1);
     Class root = objc_getClass("NSObject");
     Class cls = objc_allocateClassPair(root, "NSCursor", 0);
     CHECK(cls != NULL);
@@ -319,6 +320,60 @@ static void test_lod(void) {
     bs_lod_step(20);
     bs_gl_restore();
     CHECK(trails == 1 && particles == 1);
+}
+
+static uint64_t share_tpt_seen;
+static bool share_seen;
+static int32_t share_tpt = 1;
+static uint64_t share_tick(void *state, void *cmd) {
+    (void)state; (void)cmd;
+    share_tpt_seen = (uint64_t)share_tpt;
+    share_seen = bs_share_active;
+    return 0;
+}
+
+static void test_deadline(void) {
+    const uint64_t budget = HZ / 60;
+    /* 19 ms battle tick: cut before the first one, a true single tick. */
+    CHECK(bs_deadline_last(0, 16, 0, 19 * MS, 50 * MS, budget));
+    /* 4 ms tick, 7 ms render: run the first, the second is the last. */
+    CHECK(!bs_deadline_last(0, 16, 0, 4 * MS, 7 * MS, budget));
+    CHECK(bs_deadline_last(1, 16, 4 * MS, 4 * MS, 7 * MS, budget));
+    CHECK(bs_deadline_last(15, 16, 0, 0, 0, budget));       /* the hard limit */
+    CHECK(!bs_deadline_last(14, 16, 0, 0, 0, budget));
+    CHECK(bs_share_interval(budget, 7 * MS, 0.25) == budget - 7 * MS);
+    CHECK(bs_share_interval(budget, 30 * MS, 0.25) == 10 * MS);
+    CHECK(bs_share_interval(budget, 30 * MS, 0.5) == 30 * MS);
+
+    const bs_warp_api api = { f_init, f_update, f_stats, f_free, NULL };
+    CHECK(bs_gov_start(&api, 60, 1, 16, &share_tpt, HZ));
+    bs_play_test_deadline(16, 0.25, 19 * MS, 30 * MS);
+    CHECK(!bs_tick_is_last(0));                 /* not warping yet */
+    answer = 2;
+    set_state(4, 0, 0);
+    uint64_t now = 2000 * HZ;
+    bs_gov_before_turn(idler, now);
+    sim(1, MS);
+    bs_gov_before_turn(idler, now += 30 * MS);
+    CHECK(share_tpt == 16);                     /* max_n, not Blood's batch */
+    CHECK(bs_tick_is_last(0) == 1);
+
+    bs_tick_orig = share_tick;                  /* heavy tick: pump opened */
+    bs_tick(NULL, NULL);
+    CHECK(share_tpt_seen == 1 && share_seen && share_tpt == 16 && !bs_share_active);
+    bs_play_test_deadline(16, 0, 19 * MS, 30 * MS);
+    bs_tick(NULL, NULL);
+    CHECK(share_tpt_seen == 16 && !share_seen);             /* share off */
+    bs_play_test_deadline(16, 0.25, MS, MS);
+    bs_tick(NULL, NULL);
+    CHECK(share_tpt_seen == 16 && !share_seen);             /* light tick */
+
+    set_state(4, 1, 0);
+    bs_gov_before_turn(idler, now += MS);
+    CHECK(share_tpt == 1 && !bs_tick_is_last(0));           /* paused: stock */
+    bs_tick_enter_hook = NULL;
+    bs_tick_exit_hook = NULL;
+    bs_play_shutdown();
 }
 
 static void test_real_blood(void) {
@@ -365,6 +420,7 @@ int main(void) {
     test_idle_sleep();
     test_cursor();
     test_lod();
+    test_deadline();
     test_real_blood();
     printf("test_play: %s\n", failures ? "FAIL" : "PASS");
     return failures != 0;
