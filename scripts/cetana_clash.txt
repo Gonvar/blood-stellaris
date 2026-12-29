@@ -1,0 +1,4 @@
+effect event_target:synth_queen_country_global = { set_country_type = awakened_synth_queen set_country_flag = protected_from_queen_storm }
+effect synth_queen_set_war_hostility = yes
+effect set_global_flag = synth_queen_war_started
+effect event_target:bench_player = { every_owned_fleet = { limit = { has_fleet_flag = bench_armada } set_location = { target = event_target:synth_queen_capital_system distance = 60 angle = random } set_fleet_stance = aggressive set_aggro_range_measure_from = self set_aggro_range = 1000 } }
