@@ -1,0 +1,68 @@
+#!/bin/bash
+# End-to-end: inject build/libstellaris_hook.dylib into test_target.
+set -euo pipefail
+cd "$(dirname "$0")"
+SHIM="$(cd ../build && pwd)/libstellaris_hook.dylib"
+STUB="$PWD/libblood_stub.dylib"
+LOG="$(mktemp -t bs_test_log)"
+trap 'rm -f "$LOG"' EXIT
+fail() { echo "FAIL: $*"; cat "$LOG"; exit 1; }
+
+./test_hook
+
+read -r HOT ADRP SITE GATE <<<"$(./test_target --offsets)"
+OFFSETS="$HOT:entry,$ADRP,$SITE"
+
+run() { # mode blood_lib [extra env assignments are read from the caller]
+    : >"$LOG"
+    DYLD_INSERT_LIBRARIES="$SHIM" BS_SKIP_UUID_CHECK="${SKIP:-1}" BS_LOG_PATH="$LOG" \
+    BS_MODE="$1" BS_BLOOD_LIB="$2" BS_SIM_RENDER_HZ=15 BS_HOOK_OFFSET="$OFFSETS" \
+    BS_HOOK_RETVAL=0x5151 ./test_target ${3:-$1} 2>/dev/null
+}
+
+run probe "$STUB" || fail probe
+[ "$(grep -c ' installed (' "$LOG")" = 3 ] || fail "probe: hooks not installed"
+grep -q 'stats(exit) mode=probe .*skipped=0 off_main=100' "$LOG" || fail "probe: stats"
+
+run active "$STUB" || fail active
+grep -q 'stats(exit) blood total=' "$LOG" || fail "active: blood stats"
+grep -E 'stats\(exit\)' "$LOG" | sed 's/^/    /'
+
+run off "$STUB" || fail off
+! grep -q ' installed (' "$LOG" || fail "off: patched anyway"
+
+BS_STUB_TRAP=1 run active "$STUB" probe || fail "trapping Blood must fail open"
+grep -q 'Blood trapped' "$LOG" || fail "trap: no log"
+
+run active /nonexistent.dylib probe || fail "missing lib must fail open"
+grep -q 'Blood library not loaded' "$LOG" || fail "missing lib: no log"
+
+SKIP=0 run active "$STUB" probe || fail "uuid mismatch must be inert"
+grep -q 'UUID mismatch' "$LOG" || fail "uuid: no log"
+! grep -q ' installed (' "$LOG" || fail "uuid: patched anyway"
+
+# Typed gate hook.
+all="$OFFSETS"
+OFFSETS="$GATE:gate"
+for m in probe active; do
+    run "$m" "$STUB" "gate $m" || fail "gate $m"
+    grep -q ' installed (gate' "$LOG" || fail "gate: not installed"
+done
+OFFSETS="$all"
+
+# Dry run: patches, then exits before main() prints anything.
+out="$(BS_DRY_RUN=1 run probe "$STUB")" || fail "dry run status"
+[ -z "$out" ] || fail "dry run reached main()"
+
+REAL="$(cd ../build && pwd)/libblood_stellaris.dylib"
+if [ -f "$REAL" ]; then
+    echo "--- real Blood library ---"
+    run probe "$REAL" || fail "real blood probe"
+    run active "$REAL" || fail "real blood active"
+    ! grep -Eq 'bs_init failed|Blood trapped' "$LOG" || fail "real blood errored"
+    OFFSETS="$GATE:gate"; run active "$REAL" "gate active" >/dev/null || fail "real blood gate"
+    grep -E 'Blood|stats\(exit\)' "$LOG" | sed 's/^/    /'
+else
+    echo "(build/libblood_stellaris.dylib not present: tested with stub only)"
+fi
+echo "ALL SHIM TESTS PASSED"

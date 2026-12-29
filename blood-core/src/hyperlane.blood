@@ -1,0 +1,214 @@
+namespace blood_stellaris
+
+/// Limits that keep every distance and heap key inside 64 bits.
+pub const MAX_NODES: u32 = 65_536
+pub const MAX_LANES: u64 = 1_048_576
+pub const MAX_GATEWAYS: u64 = 256
+pub const MAX_COST: u32 = 1_048_576
+
+const NODE_BITS: u64 = 16
+const NODE_MASK: u64 = 65_535
+const NO_NODE: u32 = 4_294_967_295
+
+/// One undirected hyperlane.
+@repr(C) @derive(abi.C, Copy)
+pub struct BsLane {
+    pub a: u32
+    pub b: u32
+    pub cost: u32
+}
+
+/// Compressed Sparse Row adjacency: the edges leaving `u` are
+/// `dst[row[u]..row[u + 1]]` with matching `cost`.
+pub struct Galaxy {
+    row: Vec<u32>
+    dst: Vec<u32>
+    cost: Vec<u32>
+}
+
+/// Reusable Dijkstra buffers. `dist[v]` and `prev[v]` are valid only when
+/// `stamp[v] == epoch`, so a new query clears nothing.
+pub struct Scratch {
+    dist: Vec<u64>
+    prev: Vec<u32>
+    stamp: Vec<u32>
+    epoch: u32
+    heap: std.BinaryHeap<u64>
+}
+
+/// Builds the CSR graph, or `.None` when an id or cost is out of range.
+///
+/// Gateways are linked all-to-all at `gateway_cost`. A lane whose two ends both
+/// hold a hyper relay costs `relay_percent` percent of its normal cost.
+pub fn Galaxy.build(
+    node_count: u32,
+    lanes: [BsLane],
+    gateways: [u32],
+    relays: [u32],
+    gateway_cost: u32,
+    relay_percent: u32,
+) -> Option<Galaxy> {
+    if node_count == 0 || node_count > MAX_NODES || lanes.len() > MAX_LANES {
+        return .None
+    }
+    if gateways.len() > MAX_GATEWAYS || gateway_cost > MAX_COST {
+        return .None
+    }
+    if relay_percent == 0 || relay_percent > 100 {
+        return .None
+    }
+    let n = node_count.to_u64()
+    let has_relay: Vec<bool> = Vec.filled(n, false)
+    for r in relays {
+        if r >= node_count {
+            return .None
+        }
+        has_relay[r.to_u64()] = true
+    }
+    let has_gateway: Vec<bool> = Vec.filled(n, false)
+    for g in gateways {
+        if g >= node_count || has_gateway[g.to_u64()] {
+            return .None
+        }
+        has_gateway[g.to_u64()] = true
+    }
+
+    // Pass 1: out-degrees, shifted by one so the prefix sum yields row starts.
+    let row: Vec<u32> = Vec.filled(n + 1, 0)
+    for l in lanes {
+        if l.a >= node_count || l.b >= node_count || l.a == l.b || l.cost > MAX_COST {
+            return .None
+        }
+        row[l.a.to_u64() + 1] += 1
+        row[l.b.to_u64() + 1] += 1
+    }
+    let peers: u32 = if gateways.len() == 0 { 0 } else { (gateways.len() - 1).to_u32() }
+    for g in gateways {
+        row[g.to_u64() + 1] += peers
+    }
+    for i in 1..=n {
+        row[i] += row[i - 1]
+    }
+
+    // Pass 2: place every directed edge at its row's cursor.
+    let edge_count = row[n].to_u64()
+    let cursor: Vec<u32> = row.clone()
+    let dst: Vec<u32> = Vec.filled(edge_count, 0)
+    let cost: Vec<u32> = Vec.filled(edge_count, 0)
+    for l in lanes {
+        let c: u32 = if has_relay[l.a.to_u64()] && has_relay[l.b.to_u64()] {
+            (l.cost.to_u64() * relay_percent.to_u64() / 100).to_u32()
+        } else {
+            l.cost
+        }
+        put_edge(mut cursor, mut dst, mut cost, l.a, l.b, c)
+        put_edge(mut cursor, mut dst, mut cost, l.b, l.a, c)
+    }
+    for g in gateways {
+        for h in gateways {
+            if g != h {
+                put_edge(mut cursor, mut dst, mut cost, g, h, gateway_cost)
+            }
+        }
+    }
+    .Some(Galaxy { row, dst, cost })
+}
+
+priv fn put_edge(mut cursor: Vec<u32>, mut dst: Vec<u32>, mut cost: Vec<u32>, from: u32, to: u32, c: u32) {
+    let at = cursor[from.to_u64()].to_u64()
+    dst[at] = to
+    cost[at] = c
+    cursor[from.to_u64()] += 1
+}
+
+pub fn Galaxy.node_count(g: Galaxy) -> u32 {
+    (g.row.len() - 1).to_u32()
+}
+
+pub fn Galaxy.edge_count(g: Galaxy) -> u64 {
+    g.dst.len()
+}
+
+/// Buffers sized for `g`, so queries on it never allocate.
+pub fn Scratch.for_galaxy(g: Galaxy) -> Scratch {
+    let n = g.node_count().to_u64()
+    Scratch {
+        dist: Vec.filled(n, 0),
+        prev: Vec.filled(n, NO_NODE),
+        stamp: Vec.filled(n, 0),
+        epoch: 0,
+        // Lazy deletion pushes at most once per edge, plus the source.
+        heap: std.BinaryHeap.with_capacity<u64>(g.edge_count() + 1),
+    }
+}
+
+/// Dijkstra with early exit. Returns the distance, or `.None` when `dst` is
+/// unreachable or an id is out of range. `s` must come from `for_galaxy(g)`.
+///
+/// Plain Dijkstra rather than A*: gateways join far-apart stars, so no
+/// straight-line heuristic is admissible.
+pub fn Galaxy.shortest(g: Galaxy, mut s: Scratch, src: u32, dst: u32) -> Option<u64> {
+    let n = g.node_count()
+    if src >= n || dst >= n {
+        return .None
+    }
+    if s.epoch == std.u32.MAX {
+        for v in mut s.stamp {
+            v = 0
+        }
+        s.epoch = 0
+    }
+    s.epoch += 1
+    s.heap.clear()
+    s.dist[src.to_u64()] = 0
+    s.prev[src.to_u64()] = NO_NODE
+    s.stamp[src.to_u64()] = s.epoch
+    // `BinaryHeap` pops the largest key, so keys are stored complemented.
+    s.heap.push(std.u64.MAX - src.to_u64())
+
+    while s.heap.pop() is .Some(top) {
+        let key = std.u64.MAX - top
+        let u = key & NODE_MASK
+        let d = key >> NODE_BITS
+        if d > s.dist[u] {
+            continue
+        }
+        if u == dst.to_u64() {
+            return .Some(d)
+        }
+        let end = g.row[u + 1].to_u64()
+        for e in g.row[u].to_u64()..end {
+            let v = g.dst[e].to_u64()
+            let next = d + g.cost[e].to_u64()
+            if s.stamp[v] != s.epoch || next < s.dist[v] {
+                s.stamp[v] = s.epoch
+                s.dist[v] = next
+                s.prev[v] = u.to_u32()
+                s.heap.push(std.u64.MAX - ((next << NODE_BITS) | v))
+            }
+        }
+    }
+    .None
+}
+
+/// Stars on the path the last successful `shortest(.., dst)` found.
+pub fn Scratch.path_len(s: Scratch, dst: u32) -> u64 {
+    loop (v: u32 = dst, len: u64 = 1) {
+        let p = s.prev[v.to_u64()]
+        if p == NO_NODE {
+            break len
+        }
+        continue(p, len + 1)
+    }
+}
+
+/// Writes that path source-first into `out[0..len]`, where `len` is `path_len(dst)`.
+pub fn Scratch.write_path(s: Scratch, dst: u32, len: u64, mut out: [u32]) {
+    loop (v: u32 = dst, i: u64 = len) {
+        if i == 0 {
+            break
+        }
+        out[i - 1] = v
+        continue(s.prev[v.to_u64()], i - 1)
+    }
+}

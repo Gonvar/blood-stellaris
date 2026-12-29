@@ -1,0 +1,123 @@
+/// C ABI of the Blood logic core. No mutable globals: all state lives behind
+/// opaque `std.hot` handles.
+///
+/// A trap inside a `cdylib` export returns 0; check `blood_last_trap_code()`.
+namespace blood_stellaris
+
+const PATH_INVALID: u32 = 0
+const PATH_FOUND: u32 = 1
+const PATH_UNREACHABLE: u32 = 2
+const PATH_TRUNCATED: u32 = 3
+
+struct Engine {
+    galaxy: Galaxy
+    scratch: Scratch
+}
+
+/// Returns a pacing handle, or 0 for an unknown mode.
+@export("bs_init")
+pub fn bs_init(target_sim_render_hz: u32, mode: u32) -> u64 {
+    if mode > MODE_THROTTLE {
+        return 0
+    }
+    match move std.hot.try_box_new_shared(Pacer.new(target_sim_render_hz, mode)) {
+        .Ok(handle) => handle,
+        .Err(_) => 0,
+    }
+}
+
+/// Returns 1 when `handle` was live and is now released.
+@export("bs_shutdown")
+pub fn bs_shutdown(handle: u64) -> u32 {
+    if std.hot.try_box_drop<Pacer>(handle) { 1 } else { 0 }
+}
+
+/// 1 = render, 0 = skip. Fails open: an invalid handle, or one another thread
+/// is using right now, answers 1 and records nothing.
+@export("bs_should_render_midtick")
+pub fn bs_should_render_midtick(handle: u64, now_ns: u64, call_site_id: u32) -> u32 {
+    std.hot.try_with_box_mut<Pacer, u32>(handle) { p =>
+        if p.should_render(now_ns, call_site_id) { 1 } else { 0 }
+    } ?? 1
+}
+
+/// Returns 1 and fills `out`, or 0 (leaving `out` alone) for a bad handle.
+@export("bs_get_stats")
+pub fn bs_get_stats(handle: u64, mut out: BsStats) -> u32 {
+    let found = std.hot.try_with_box_mut<Pacer, BsStats>(handle) { p => p.stats }
+    if found is .Some(stats) {
+        out = stats
+        1
+    } else {
+        0
+    }
+}
+
+/// Calls seen from one call site (the first 8 distinct ids are tracked).
+@export("bs_get_site_calls")
+pub fn bs_get_site_calls(handle: u64, call_site_id: u32) -> u64 {
+    std.hot.try_with_box_mut<Pacer, u64>(handle) { p => p.site_calls(call_site_id) } ?? 0
+}
+
+/// Builds a galaxy graph (the inputs are copied). Returns 0 if they are invalid.
+/// Queries on one handle are exclusive; use one handle per thread.
+@export("bs_graph_new")
+pub fn bs_graph_new(
+    node_count: u32,
+    lanes: [BsLane],
+    gateways: [u32],
+    relays: [u32],
+    gateway_cost: u32,
+    relay_cost_percent: u32,
+) -> u64 {
+    let built = Galaxy.build(node_count, lanes, gateways, relays, gateway_cost, relay_cost_percent)
+    let .Some(galaxy) = built else { return 0 }
+    let scratch = Scratch.for_galaxy(galaxy)
+    match move std.hot.try_box_new_shared(Engine { galaxy, scratch }) {
+        .Ok(handle) => handle,
+        .Err(_) => 0,
+    }
+}
+
+/// Shortest path from `src` to `dst`, both ends included.
+///
+/// Returns 0 = bad or busy handle or bad star id, 1 = found, 2 = unreachable,
+/// 3 = `out_path` too small (`out_len` and `out_cost` are still set).
+@export("bs_graph_path")
+pub fn bs_graph_path(
+    handle: u64,
+    src: u32,
+    dst: u32,
+    mut out_path: [u32],
+    mut out_len: u32,
+    mut out_cost: u64,
+) -> u32 {
+    out_len = 0
+    out_cost = 0
+    // Taken out of the box for the query; a busy or dead handle yields `.None`.
+    let .Some(e) = std.hot.try_box_take<Engine>(handle) else { return PATH_INVALID }
+    let n = e.galaxy.node_count()
+    let status: u32 = if src >= n || dst >= n {
+        PATH_INVALID
+    } else if e.galaxy.shortest(mut e.scratch, src, dst) is .Some(d) {
+        let stars = e.scratch.path_len(dst)
+        out_len = stars.to_u32()
+        out_cost = d
+        if stars > out_path.len() {
+            PATH_TRUNCATED
+        } else {
+            e.scratch.write_path(dst, stars, mut out_path)
+            PATH_FOUND
+        }
+    } else {
+        PATH_UNREACHABLE
+    }
+    let _ = std.hot.try_box_put<Engine>(handle, move e)
+    status
+}
+
+/// Returns 1 when `handle` was a live graph and is now released.
+@export("bs_graph_free")
+pub fn bs_graph_free(handle: u64) -> u32 {
+    if std.hot.try_box_drop<Engine>(handle) { 1 } else { 0 }
+}

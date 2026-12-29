@@ -1,0 +1,90 @@
+namespace blood_stellaris
+
+/// Probe mode: every call renders; counts and timing are still recorded.
+pub const MODE_PROBE: u32 = 0
+
+/// Throttle mode: mid-tick renders are limited to the target cadence.
+pub const MODE_THROTTLE: u32 = 1
+
+const NS_PER_SEC: u64 = 1_000_000_000
+
+/// Distinct call sites counted separately. Later ids only show in `total_calls`.
+const MAX_SITES: u64 = 8
+
+/// Counters exposed to the C shim. `max_gap_ns` is the longest time between
+/// two consecutive allowed renders.
+@repr(C) @derive(abi.C, Copy, Eq)
+pub struct BsStats {
+    pub total_calls: u64
+    pub allowed_calls: u64
+    pub skipped_calls: u64
+    pub last_render_ns: u64
+    pub max_gap_ns: u64
+}
+
+@derive(Copy)
+struct SiteCount {
+    id: u32
+    calls: u64
+}
+
+/// Pacing state for Stellaris's mid-tick render pump. All call sites share one
+/// cadence, because they all present the same frame.
+pub struct Pacer {
+    mode: u32
+    interval_ns: u64
+    pub stats: BsStats
+    priv sites: Vec<SiteCount>
+}
+
+/// `target_hz == 0` disables throttling.
+pub fn Pacer.new(target_hz: u32, mode: u32) -> Pacer {
+    let interval_ns: u64 = if target_hz == 0 { 0 } else { NS_PER_SEC / target_hz.to_u64() }
+    Pacer {
+        mode,
+        interval_ns,
+        stats: BsStats { total_calls: 0, allowed_calls: 0, skipped_calls: 0, last_render_ns: 0, max_gap_ns: 0 },
+        sites: Vec.with_capacity<SiteCount>(MAX_SITES),
+    }
+}
+
+/// Decides one mid-tick render. The first call always renders, and so does a
+/// clock that went backwards, so a bad timestamp can never freeze the screen.
+pub fn Pacer.should_render(mut p: Pacer, now_ns: u64, call_site_id: u32) -> bool {
+    p.stats.total_calls += 1
+    count_site(mut p.sites, call_site_id)
+    let first = p.stats.allowed_calls == 0
+    let rewound = now_ns < p.stats.last_render_ns
+    let gap: u64 = if first || rewound { 0 } else { now_ns - p.stats.last_render_ns }
+    if p.mode == MODE_THROTTLE && !first && !rewound && gap < p.interval_ns {
+        p.stats.skipped_calls += 1
+        return false
+    }
+    if gap > p.stats.max_gap_ns {
+        p.stats.max_gap_ns = gap
+    }
+    p.stats.allowed_calls += 1
+    p.stats.last_render_ns = now_ns
+    true
+}
+
+pub fn Pacer.site_calls(p: Pacer, call_site_id: u32) -> u64 {
+    for s in p.sites {
+        if s.id == call_site_id {
+            return s.calls
+        }
+    }
+    0
+}
+
+priv fn count_site(mut sites: Vec<SiteCount>, id: u32) {
+    for s in mut sites {
+        if s.id == id {
+            s.calls += 1
+            return
+        }
+    }
+    if sites.len() < MAX_SITES {
+        sites.push(SiteCount { id, calls: 1 })
+    }
+}

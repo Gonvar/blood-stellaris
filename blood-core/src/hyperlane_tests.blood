@@ -1,0 +1,211 @@
+namespace blood_stellaris
+
+const COLS: u64 = 40
+const ROWS: u64 = 25
+const STARS: u64 = 1000
+const GATEWAY_COST: u32 = 50
+const RELAY_PERCENT: u32 = 40
+
+struct Synth {
+    lanes: Vec<BsLane>
+    gateways: Vec<u32>
+    relays: Vec<u32>
+}
+
+priv fn isqrt(x: u64) -> u64 {
+    loop (r: u64 = 0) {
+        if (r + 1) * (r + 1) > x {
+            break r
+        }
+        continue(r + 1)
+    }
+}
+
+priv fn star_lane(xs: Vec<u64>, ys: Vec<u64>, a: u64, b: u64) -> BsLane {
+    let dx: u64 = if xs[a] > xs[b] { xs[a] - xs[b] } else { xs[b] - xs[a] }
+    let dy: u64 = if ys[a] > ys[b] { ys[a] - ys[b] } else { ys[b] - ys[a] }
+    BsLane { a: a.to_u32(), b: b.to_u32(), cost: isqrt(dx * dx + dy * dy).to_u32() }
+}
+
+/// 1,000 stars on a jittered 40x25 grid: every row is a chain and column 0
+/// joins the rows, so it is connected. 20 spread gateways; 400 relays filling
+/// the western 16 columns, like one empire's territory.
+priv fn synth_galaxy(seed: u64) -> Synth {
+    let rng = std.rand.seeded(seed)
+    let xs: Vec<u64> = []
+    let ys: Vec<u64> = []
+    for i in 0..STARS {
+        xs.push((i % COLS) * 100 + rng.below(60))
+        ys.push((i / COLS) * 100 + rng.below(60))
+    }
+    let lanes: Vec<BsLane> = []
+    let relays: Vec<u32> = []
+    for i in 0..STARS {
+        let col = i % COLS
+        let row = i / COLS
+        if col + 1 < COLS {
+            lanes.push(star_lane(xs, ys, i, i + 1))
+        }
+        if row + 1 < ROWS && (col == 0 || rng.below(100) < 45) {
+            lanes.push(star_lane(xs, ys, i, i + COLS))
+        }
+        if row + 1 < ROWS && col + 1 < COLS && rng.below(100) < 10 {
+            lanes.push(star_lane(xs, ys, i, i + COLS + 1))
+        }
+        if col < 16 {
+            relays.push(i.to_u32())
+        }
+    }
+    let gateways: Vec<u32> = [(g * 50 + 7).to_u32() for g in 0..20]
+    Synth { lanes, gateways, relays }
+}
+
+priv fn build(s: Synth) -> Galaxy {
+    let built = Galaxy.build(STARS.to_u32(), s.lanes, s.gateways, s.relays, GATEWAY_COST, RELAY_PERCENT)
+    let .Some(g) = built else {
+        assert false
+        return build(s)
+    }
+    g
+}
+
+priv fn relax(mut dist: Vec<u64>, a: u64, b: u64, c: u64) -> bool {
+    if dist[a] != std.u64.MAX && dist[a] + c < dist[b] {
+        dist[b] = dist[a] + c
+        true
+    } else {
+        false
+    }
+}
+
+/// Independent oracle: Bellman-Ford over the raw lane list and rules.
+priv fn bellman_ford(s: Synth, src: u64) -> Vec<u64> {
+    let relay: Vec<bool> = Vec.filled(STARS, false)
+    for r in s.relays {
+        relay[r.to_u64()] = true
+    }
+    let dist: Vec<u64> = Vec.filled(STARS, std.u64.MAX)
+    dist[src] = 0
+    loop (changed: bool = true) {
+        if !changed {
+            break
+        }
+        let again = false
+        for l in s.lanes {
+            let a = l.a.to_u64()
+            let b = l.b.to_u64()
+            let c = l.cost.to_u64()
+            if relay[a] && relay[b] {
+                c = c * RELAY_PERCENT.to_u64() / 100
+            }
+            if relax(mut dist, a, b, c) {
+                again = true
+            }
+            if relax(mut dist, b, a, c) {
+                again = true
+            }
+        }
+        for g in s.gateways {
+            for h in s.gateways {
+                if g != h && relax(mut dist, g.to_u64(), h.to_u64(), GATEWAY_COST.to_u64()) {
+                    again = true
+                }
+            }
+        }
+        continue(again)
+    }
+    dist
+}
+
+test "synthetic galaxy has the requested shape" {
+    let s = synth_galaxy(1)
+    assert s.gateways.len() == 20
+    assert s.relays.len() == 400
+    let g = build(s)
+    assert g.node_count() == 1000
+    assert g.edge_count() == 2 * s.lanes.len() + 20 * 19
+}
+
+test "dijkstra matches bellman-ford on every destination" {
+    let s = synth_galaxy(2)
+    let g = build(s)
+    let scratch = Scratch.for_galaxy(g)
+    for src in [0u64, 7, 57, 499, 640, 999] {
+        let want = bellman_ford(s, src)
+        for dst in 0..STARS {
+            let got = g.shortest(mut scratch, src.to_u32(), dst.to_u32())
+            assert (got ?? std.u64.MAX) == want[dst]
+        }
+    }
+}
+
+test "returned paths are walkable and sum to the distance" {
+    let s = synth_galaxy(3)
+    let g = build(s)
+    let scratch = Scratch.for_galaxy(g)
+    let path: Vec<u32> = Vec.filled(STARS, 0)
+    let rng = std.rand.seeded(11)
+    for _q in 0..200 {
+        let src = rng.below(STARS).to_u32()
+        let dst = rng.below(STARS).to_u32()
+        let total = g.shortest(mut scratch, src, dst) ?? std.u64.MAX
+        let len = scratch.path_len(dst)
+        scratch.write_path(dst, len, mut path.items.slice_mut(0, STARS))
+        assert path[0] == src && path[len - 1] == dst
+        let sum: u64 = 0
+        for i in 1..len {
+            let from = path[i - 1].to_u64()
+            let step = std.u64.MAX
+            for e in g.row[from].to_u64()..g.row[from + 1].to_u64() {
+                if g.dst[e] == path[i] && g.cost[e].to_u64() < step {
+                    step = g.cost[e].to_u64()
+                }
+            }
+            sum += step
+        }
+        assert sum == total
+    }
+}
+
+test "throughput on 1,000 stars without allocating per query" {
+    let g = build(synth_galaxy(4))
+    let scratch = Scratch.for_galaxy(g)
+    let rng = std.rand.seeded(21)
+    let queries: u64 = 2000
+    let allocs = std.perf.heap_allocs()
+    let start = std.perf.now_ns()
+    let sink: u64 = 0
+    for _q in 0..queries {
+        let src = rng.below(STARS).to_u32()
+        let dst = rng.below(STARS).to_u32()
+        sink += g.shortest(mut scratch, src, dst) ?? 0
+    }
+    let per_query = (std.perf.now_ns() - start) / queries
+    assert std.perf.heap_allocs() == allocs
+    assert sink > 0
+    let _ = dbg("edges=${g.edge_count()} ns_per_query=$per_query")
+    // Generous: this also has to pass in an unoptimized build.
+    assert per_query < 5_000_000
+}
+
+pub fn bench_shortest_path_1000_stars(mut b: std.perf.Bencher) -> u64 {
+    let g = build(synth_galaxy(4))
+    let scratch = Scratch.for_galaxy(g)
+    let rng = std.rand.seeded(21)
+    let sink: u64 = 0
+    while b.step() {
+        let src = rng.below(STARS).to_u32()
+        let dst = rng.below(STARS).to_u32()
+        sink = sink.wrapping_add(g.shortest(mut scratch, src, dst) ?? 0)
+    }
+    sink
+}
+
+pub fn bench_build_1000_stars(mut b: std.perf.Bencher) -> u64 {
+    let s = synth_galaxy(4)
+    let sink: u64 = 0
+    while b.step() {
+        sink = sink.wrapping_add(build(s).edge_count())
+    }
+    sink
+}
