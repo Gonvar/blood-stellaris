@@ -168,3 +168,84 @@ pub fn bs_graph_path(
 pub fn bs_graph_free(handle: u64) -> u32 {
     if std.hot.try_box_drop<Engine>(handle) { 1 } else { 0 }
 }
+
+/// Fills the whole row from `src` in one search: `out_hops_ptr[v]` gets the lane
+/// count of the path `bs_graph_path(src, v)` returns (0xFFFF if unreachable) and
+/// `out_costs_ptr[v]` its cost (UINT64_MAX if unreachable).
+///
+/// Either pointer may be NULL. Each non-NULL one must have room for `out_len`
+/// elements, and the two must not overlap. Returns 1 on success; 0, writing
+/// nothing, for a bad or busy handle, a bad `src`, or `out_len` below the node
+/// count.
+@export("bs_graph_all_from")
+pub fn bs_graph_all_from(
+    handle: u64,
+    src: u32,
+    out_hops_ptr: Option<std.ffi.MutPtr<u16>>,
+    out_costs_ptr: Option<std.ffi.MutPtr<u64>>,
+    out_len: std.ffi.CSize,
+) -> u32 {
+    let .Some(e) = std.hot.try_box_take<Engine>(handle) else { return 0 }
+    let n = e.galaxy.node_count().to_u64()
+    let ok = out_len.to_u64() >= n && e.galaxy.all_from(mut e.scratch, src)
+    if ok {
+        provide { std.Unsafe } {
+            if out_hops_ptr is .Some(hops) {
+                for v in 0..n {
+                    hops.write_at(v, e.scratch.hops_to(v))
+                }
+            }
+            if out_costs_ptr is .Some(costs) {
+                for v in 0..n {
+                    costs.write_at(v, e.scratch.cost_to(v))
+                }
+            }
+        }
+    }
+    let _ = std.hot.try_box_put<Engine>(handle, move e)
+    if ok { 1 } else { 0 }
+}
+
+/// Returns a warp governor handle, or 0 if it cannot be allocated. Out-of-range
+/// settings are clamped: `target_fps` to 1..=60, `min_n` to 1..=100, `max_n`
+/// to `min_n`..=300.
+@export("bs_warp_init")
+pub fn bs_warp_init(target_fps: u32, min_n: u32, max_n: u32) -> u64 {
+    match move std.hot.try_box_new_shared(Warp.new(target_fps, min_n, max_n)) {
+        .Ok(handle) => handle,
+        .Err(_) => 0,
+    }
+}
+
+/// The number of ticks to run this frame. 1 whenever the game is paused, not at
+/// max speed or in multiplayer. Fails open with 1 for a bad or busy handle.
+@export("bs_warp_update")
+pub fn bs_warp_update(
+    handle: u64,
+    tick_ns: u64,
+    frame_ns: u64,
+    is_max_speed: u32,
+    is_paused: u32,
+    is_singleplayer: u32,
+) -> u32 {
+    let warping = is_paused == 0 && is_max_speed != 0 && is_singleplayer != 0
+    std.hot.try_with_box_mut<Warp, u32>(handle) { w => w.update(tick_ns, frame_ns, warping) } ?? 1
+}
+
+/// Returns 1 and fills `out`, or 0 (leaving `out` alone) for a bad handle.
+@export("bs_warp_get_stats")
+pub fn bs_warp_get_stats(handle: u64, mut out: BsWarpStats) -> u32 {
+    let found = std.hot.try_with_box_mut<Warp, BsWarpStats>(handle) { w => w.stats }
+    if found is .Some(stats) {
+        out = stats
+        1
+    } else {
+        0
+    }
+}
+
+/// Returns 1 when `handle` was a live governor and is now released.
+@export("bs_warp_free")
+pub fn bs_warp_free(handle: u64) -> u32 {
+    if std.hot.try_box_drop<Warp>(handle) { 1 } else { 0 }
+}

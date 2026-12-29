@@ -10,6 +10,11 @@ const NODE_BITS: u64 = 16
 const NODE_MASK: u64 = 65_535
 const NO_NODE: u32 = 4_294_967_295
 
+/// `all_from` markers for a star that cannot be reached. A real hop count stops
+/// one short of the marker.
+pub const HOPS_UNREACHABLE: u16 = 65_535
+pub const COST_UNREACHABLE: u64 = 18_446_744_073_709_551_615
+
 /// One undirected hyperlane.
 @repr(C) @derive(abi.C, Copy)
 pub struct BsLane {
@@ -26,11 +31,12 @@ pub struct Galaxy {
     cost: Vec<u32>
 }
 
-/// Reusable Dijkstra buffers. `dist[v]` and `prev[v]` are valid only when
+/// Reusable Dijkstra buffers. `dist[v]`, `prev[v]` and `hops[v]` are valid only when
 /// `stamp[v] == epoch`, so a new query clears nothing.
 pub struct Scratch {
     dist: Vec<u64>
     prev: Vec<u32>
+    hops: Vec<u32>
     stamp: Vec<u32>
     epoch: u32
     heap: std.BinaryHeap<u64>
@@ -135,6 +141,7 @@ pub fn Scratch.for_galaxy(g: Galaxy) -> Scratch {
     Scratch {
         dist: Vec.filled(n, 0),
         prev: Vec.filled(n, NO_NODE),
+        hops: Vec.filled(n, 0),
         stamp: Vec.filled(n, 0),
         epoch: 0,
         // Lazy deletion pushes at most once per edge, plus the source.
@@ -152,6 +159,37 @@ pub fn Galaxy.shortest(g: Galaxy, mut s: Scratch, src: u32, dst: u32) -> Option<
     if src >= n || dst >= n {
         return .None
     }
+    g.search(mut s, src, dst)
+}
+
+/// One full Dijkstra pass: afterwards `hops_to` and `cost_to` answer for every
+/// star, matching the path `shortest(.., src, v)` would return. Returns false,
+/// leaving `s` alone, when `src` is out of range.
+pub fn Galaxy.all_from(g: Galaxy, mut s: Scratch, src: u32) -> bool {
+    if src >= g.node_count() {
+        return false
+    }
+    let _ = g.search(mut s, src, NO_NODE)
+    true
+}
+
+/// Lanes on the path to `v` after `all_from`, or `HOPS_UNREACHABLE`.
+pub fn Scratch.hops_to(s: Scratch, v: u64) -> u16 {
+    if s.stamp[v] != s.epoch {
+        return HOPS_UNREACHABLE
+    }
+    let h = s.hops[v]
+    if h < HOPS_UNREACHABLE.to_u32() { h.to_u16() } else { HOPS_UNREACHABLE - 1 }
+}
+
+/// Cost of the cheapest path to `v` after `all_from`, or `COST_UNREACHABLE`.
+pub fn Scratch.cost_to(s: Scratch, v: u64) -> u64 {
+    if s.stamp[v] != s.epoch { COST_UNREACHABLE } else { s.dist[v] }
+}
+
+/// The Dijkstra loop behind both queries. Stops when `stop` is settled;
+/// `NO_NODE` settles everything reachable.
+priv fn Galaxy.search(g: Galaxy, mut s: Scratch, src: u32, stop: u32) -> Option<u64> {
     if s.epoch == std.u32.MAX {
         for v in mut s.stamp {
             v = 0
@@ -162,6 +200,7 @@ pub fn Galaxy.shortest(g: Galaxy, mut s: Scratch, src: u32, dst: u32) -> Option<
     s.heap.clear()
     s.dist[src.to_u64()] = 0
     s.prev[src.to_u64()] = NO_NODE
+    s.hops[src.to_u64()] = 0
     s.stamp[src.to_u64()] = s.epoch
     // `BinaryHeap` pops the largest key, so keys are stored complemented.
     s.heap.push(std.u64.MAX - src.to_u64())
@@ -173,7 +212,7 @@ pub fn Galaxy.shortest(g: Galaxy, mut s: Scratch, src: u32, dst: u32) -> Option<
         if d > s.dist[u] {
             continue
         }
-        if u == dst.to_u64() {
+        if u == stop.to_u64() {
             return .Some(d)
         }
         let end = g.row[u + 1].to_u64()
@@ -184,6 +223,7 @@ pub fn Galaxy.shortest(g: Galaxy, mut s: Scratch, src: u32, dst: u32) -> Option<
                 s.stamp[v] = s.epoch
                 s.dist[v] = next
                 s.prev[v] = u.to_u32()
+                s.hops[v] = s.hops[u] + 1
                 s.heap.push(std.u64.MAX - ((next << NODE_BITS) | v))
             }
         }

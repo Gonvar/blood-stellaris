@@ -1,0 +1,34 @@
+/// Reference implementations of the roadmap's Attack 5 kernels. The fast
+/// versions live in the C shim; these say what they must return.
+namespace blood_stellaris
+
+/// Fixed-point unit of the game's sine: 100000 means 1.0.
+pub const FIXED_ONE: u64 = 100_000
+
+/// Largest input of the reduced range (about pi/2).
+pub const FIXED_SIN_MAX: u64 = 157_081
+
+/// Sine on the reduced range: `x - x^3/6 + x^5/120`, truncating after every
+/// multiply exactly as the game does. Valid only for `x <= FIXED_SIN_MAX`.
+///
+/// Truncation makes it wobble: a larger `x` can give a result 1 unit smaller.
+pub fn fixed_sin_reduced(x: u64) -> u64 {
+    let x2 = x * x / FIXED_ONE
+    let x3 = x2 * x / FIXED_ONE
+    let x4 = x3 * x / FIXED_ONE
+    let x5 = x4 * x / FIXED_ONE
+    x - x3 / 6 + x5 / 120
+}
+
+/// `floor(sqrt(n))` for every `u64`, one result bit at a time, no floating point.
+pub fn exact_isqrt(n: u64) -> u64 {
+    loop (rem: u64 = n, root: u64 = 0, bit: u64 = 1 << 62) {
+        if bit == 0 {
+            break root
+        }
+        if rem >= root + bit {
+            continue(rem - (root + bit), (root >> 1) + bit, bit >> 2)
+        }
+        continue(rem, root >> 1, bit >> 2)
+    }
+}

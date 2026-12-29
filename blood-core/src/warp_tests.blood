@@ -1,0 +1,131 @@
+namespace blood_stellaris
+
+priv fn zero_warp_stats() -> BsWarpStats {
+    BsWarpStats {
+        updates: 0,
+        warp_updates: 0,
+        idle_updates: 0,
+        current_n: 0,
+        ema_tick_ns: 0,
+        ema_frame_ns: 0,
+        sum_n: 0,
+    }
+}
+
+test "paused, slow speed and multiplayer always answer 1" {
+    let h = bs_warp_init(10, 2, 100)
+    assert h != 0
+    assert bs_warp_update(h, 2 * MS, 20 * MS, 1, 1, 1) == 1
+    assert bs_warp_update(h, 2 * MS, 20 * MS, 0, 0, 1) == 1
+    assert bs_warp_update(h, 2 * MS, 20 * MS, 1, 0, 0) == 1
+    let s = zero_warp_stats()
+    assert bs_warp_get_stats(h, mut s) == 1
+    assert s.updates == 3 && s.idle_updates == 3 && s.warp_updates == 0
+    assert s.current_n == 1 && s.sum_n == 0
+    assert s.ema_tick_ns == 0 && s.ema_frame_ns == 0
+    assert bs_warp_free(h) == 1
+}
+
+test "max speed ramps without overshoot to the batch that fits the budget" {
+    // 10 fps: 100 ms budget, 20 ms frame, 2 ms ticks -> 40 ticks.
+    let h = bs_warp_init(10, 2, 100)
+    let want = [2u32, 3, 4, 5, 6, 7, 8, 10, 12, 15, 18, 22, 27, 33, 40, 40, 40]
+    let sum: u64 = 0
+    for w in want {
+        assert bs_warp_update(h, 2 * MS, 20 * MS, 1, 0, 1) == w
+        sum += w.to_u64()
+    }
+    let s = zero_warp_stats()
+    assert bs_warp_get_stats(h, mut s) == 1
+    assert s.warp_updates == want.len() && s.updates == want.len()
+    assert s.current_n == 40 && s.sum_n == sum
+    assert s.ema_tick_ns == 2 * MS && s.ema_frame_ns == 20 * MS
+    // Pausing drops to 1 at once; resuming ramps again from min_n.
+    assert bs_warp_update(h, 2 * MS, 20 * MS, 1, 1, 1) == 1
+    assert bs_warp_update(h, 2 * MS, 20 * MS, 1, 0, 1) == 2
+    assert bs_warp_free(h) == 1
+}
+
+test "averages are 7/8 old plus 1/8 new" {
+    let h = bs_warp_init(10, 1, 300)
+    let _ = bs_warp_update(h, 8 * MS, 16 * MS, 1, 0, 1)
+    let _ = bs_warp_update(h, 16 * MS, 0, 1, 0, 1)
+    let s = zero_warp_stats()
+    assert bs_warp_get_stats(h, mut s) == 1
+    assert s.ema_tick_ns == 9 * MS
+    assert s.ema_frame_ns == 14 * MS
+    assert bs_warp_free(h) == 1
+}
+
+test "a tick spike backs off smoothly and noise does not move a settled batch" {
+    let h = bs_warp_init(10, 2, 100)
+    let n: u32 = 0
+    for _i in 0..30 {
+        n = bs_warp_update(h, 2 * MS, 20 * MS, 1, 0, 1)
+    }
+    assert n == 40
+    let low: u32 = 40
+    let high: u32 = 40
+    for i in 0..200 {
+        let tick: u64 = if i % 2 == 0 { 2 * MS - 50_000 } else { 2 * MS + 50_000 }
+        let n = bs_warp_update(h, tick, 20 * MS, 1, 0, 1)
+        if n < low {
+            low = n
+        }
+        if n > high {
+            high = n
+        }
+    }
+    assert low == 40 && high == 40
+    let last: u32 = 40
+    for _i in 0..60 {
+        let n = bs_warp_update(h, 40 * MS, 20 * MS, 1, 0, 1)
+        assert n <= last && n >= last / 2
+        last = n
+    }
+    assert last == 2
+    assert bs_warp_free(h) == 1
+}
+
+test "settings are clamped and extreme samples stay in range" {
+    // fps 0 -> 1 (1 s budget), min 0 -> 1, max 100000 -> 300.
+    let wide = bs_warp_init(0, 0, 100_000)
+    let n: u32 = 0
+    for _i in 0..100 {
+        n = bs_warp_update(wide, 0, 0, 1, 0, 1)
+    }
+    assert n == 300
+    assert bs_warp_free(wide) == 1
+    // max below min is raised to min; min is capped at 100.
+    let narrow = bs_warp_init(1000, 500, 3)
+    for _i in 0..50 {
+        n = bs_warp_update(narrow, 1, 0, 1, 0, 1)
+    }
+    assert n == 100
+    for _i in 0..50 {
+        n = bs_warp_update(narrow, std.u64.MAX, std.u64.MAX, 1, 0, 1)
+    }
+    assert n == 100
+    assert bs_warp_free(narrow) == 1
+    // A frame over budget leaves min_n.
+    let busy = bs_warp_init(60, 3, 100)
+    for _i in 0..20 {
+        n = bs_warp_update(busy, 2 * MS, 500 * MS, 1, 0, 1)
+    }
+    assert n == 3
+    assert bs_warp_free(busy) == 1
+}
+
+test "dead and foreign handles fail open" {
+    let h = bs_warp_init(10, 2, 100)
+    assert bs_shutdown(h) == 0
+    assert bs_graph_free(h) == 0
+    assert bs_warp_free(h) == 1
+    assert bs_warp_free(h) == 0
+    assert bs_warp_update(h, MS, MS, 1, 0, 1) == 1
+    assert bs_warp_update(0, MS, MS, 1, 0, 1) == 1
+    let s = zero_warp_stats()
+    s.updates = 9
+    assert bs_warp_get_stats(h, mut s) == 0
+    assert s.updates == 9
+}

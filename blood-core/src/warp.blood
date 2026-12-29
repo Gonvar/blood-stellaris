@@ -1,0 +1,123 @@
+/// Adaptive warp governor (roadmap Attack 1): picks how many sim ticks one
+/// outer frame should run, so the screen still updates at `target_fps`.
+namespace blood_stellaris
+
+const WARP_NS_PER_SEC: u64 = 1_000_000_000
+
+/// Accepted ranges for the settings; values outside are clamped.
+pub const WARP_MAX_FPS: u32 = 60
+pub const WARP_MAX_MIN_N: u32 = 100
+pub const WARP_MAX_N: u32 = 300
+
+/// Tick costs below this are treated as this, so a bad sample cannot ask for a
+/// huge batch.
+const MIN_TICK_NS: u64 = 100_000
+
+/// Longer samples (a breakpoint, a suspended process) are cut to this.
+const MAX_SAMPLE_NS: u64 = 10_000_000_000
+
+/// Counters exposed to the C shim. `updates == warp_updates + idle_updates`.
+/// `current_n` is the last value returned (0 before the first update) and
+/// `sum_n` adds up the warp updates only, so the mean batch is
+/// `sum_n / warp_updates`.
+@repr(C) @derive(abi.C, Copy, Eq)
+pub struct BsWarpStats {
+    pub updates: u64
+    pub warp_updates: u64
+    pub idle_updates: u64
+    pub current_n: u64
+    pub ema_tick_ns: u64
+    pub ema_frame_ns: u64
+    pub sum_n: u64
+}
+
+pub struct Warp {
+    budget_ns: u64
+    min_n: u32
+    max_n: u32
+    /// The batch being ramped; 0 while not warping.
+    n: u32
+    pub stats: BsWarpStats
+}
+
+pub fn Warp.new(target_fps: u32, min_n: u32, max_n: u32) -> Warp {
+    let fps = clamp_u32(target_fps, 1, WARP_MAX_FPS)
+    let low = clamp_u32(min_n, 1, WARP_MAX_MIN_N)
+    Warp {
+        budget_ns: WARP_NS_PER_SEC / fps.to_u64(),
+        min_n: low,
+        max_n: clamp_u32(max_n, low, WARP_MAX_N),
+        n: 0,
+        stats: BsWarpStats {
+            updates: 0,
+            warp_updates: 0,
+            idle_updates: 0,
+            current_n: 0,
+            ema_tick_ns: 0,
+            ema_frame_ns: 0,
+            sum_n: 0,
+        },
+    }
+}
+
+/// One decision per outer frame. `tick_ns` is the cost of a single sim tick and
+/// `frame_ns` the cost of everything else in the frame.
+///
+/// Unless `warping`, the answer is 1 and the samples are ignored; the next
+/// warping update ramps up again from `min_n`. The averages are kept.
+pub fn Warp.update(mut w: Warp, tick_ns: u64, frame_ns: u64, warping: bool) -> u32 {
+    w.stats.updates += 1
+    if !warping {
+        w.stats.idle_updates += 1
+        w.stats.current_n = 1
+        w.n = 0
+        return 1
+    }
+    let seeded = w.stats.warp_updates != 0
+    w.stats.ema_tick_ns = ema(w.stats.ema_tick_ns, tick_ns, seeded)
+    w.stats.ema_frame_ns = ema(w.stats.ema_frame_ns, frame_ns, seeded)
+
+    let frame = w.stats.ema_frame_ns
+    let room: u64 = if w.budget_ns > frame { w.budget_ns - frame } else { 0 }
+    let tick = w.stats.ema_tick_ns
+    let cost: u64 = if tick > MIN_TICK_NS { tick } else { MIN_TICK_NS }
+    let fits = room / cost
+    let raw: u32 = if fits >= w.max_n.to_u64() {
+        w.max_n
+    } else {
+        clamp_u32(fits.to_u32(), w.min_n, w.max_n)
+    }
+
+    // A limit is always reached exactly; only targets between them wobble.
+    let at_limit = raw == w.min_n || raw == w.max_n
+    let dead: u32 = if at_limit { 0 } else { w.n / 16 }
+    w.n = if w.n == 0 { w.min_n } else { step_toward(w.n, raw, dead) }
+    w.stats.warp_updates += 1
+    w.stats.current_n = w.n.to_u64()
+    w.stats.sum_n += w.n.to_u64()
+    w.n
+}
+
+/// Moves `n` toward `target`: differences up to `dead` are ignored, growth
+/// is at most a quarter of `n` per update and shrinking at most half.
+priv fn step_toward(n: u32, target: u32, dead: u32) -> u32 {
+    if target > n && target - n > dead {
+        let step: u32 = if n >= 4 { n / 4 } else { 1 }
+        if target - n > step { n + step } else { target }
+    } else if target < n && n - target > dead {
+        let step: u32 = if n >= 2 { n / 2 } else { 1 }
+        if n - target > step { n - step } else { target }
+    } else {
+        n
+    }
+}
+
+/// 7/8 old + 1/8 new; the first sample seeds the average.
+priv fn ema(old: u64, sample: u64, seeded: bool) -> u64 {
+    let s: u64 = if sample > MAX_SAMPLE_NS { MAX_SAMPLE_NS } else { sample }
+    if seeded { (old * 7 + s) / 8 } else { s }
+}
+
+priv fn clamp_u32(x: u32, lo: u32, hi: u32) -> u32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}

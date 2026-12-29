@@ -1,0 +1,84 @@
+namespace blood_stellaris
+
+const U32_MAX_AS_U64: u64 = 4_294_967_295
+
+/// `r == floor(sqrt(n))`, written so that nothing overflows.
+priv fn is_floor_sqrt(r: u64, n: u64) -> bool {
+    r <= U32_MAX_AS_U64 && r * r <= n && n - r * r <= 2 * r
+}
+
+test "sine matches known values at the range boundaries" {
+    assert fixed_sin_reduced(0) == 0
+    assert fixed_sin_reduced(1) == 1
+    assert fixed_sin_reduced(100) == 100
+    // 1.0: 100000 - 100000/6 + 100000/120.
+    assert fixed_sin_reduced(FIXED_ONE) == 84_167
+    assert fixed_sin_reduced(52_360) == 50_000
+    assert fixed_sin_reduced(FIXED_SIN_MAX) == 100_453
+}
+
+test "sine stays within truncation error of the real series on every input" {
+    for x in 0..=FIXED_SIN_MAX {
+        let t = x.to_f64() / 100000.0
+        let real = (t - t * t * t / 6.0 + t * t * t * t * t / 120.0) * 100000.0
+        let off = fixed_sin_reduced(x).to_f64() - real
+        assert off > -3.0 && off < 3.0
+    }
+}
+
+test "sine never falls more than one unit below an earlier value" {
+    let peak: u64 = 0
+    for x in 0..=FIXED_SIN_MAX {
+        let y = fixed_sin_reduced(x)
+        assert y + 1 >= peak
+        if y > peak {
+            peak = y
+        }
+    }
+}
+
+test "isqrt is exact and monotone from 0 to 100,000" {
+    let last: u64 = 0
+    for n in 0..=100_000 {
+        let r = exact_isqrt(n)
+        assert is_floor_sqrt(r, n)
+        assert r >= last && r <= last + 1
+        last = r
+    }
+}
+
+test "isqrt is exact around every kind of square and at the u64 limit" {
+    assert exact_isqrt(std.u64.MAX) == U32_MAX_AS_U64
+    assert exact_isqrt(std.u64.MAX - 1) == U32_MAX_AS_U64
+    assert exact_isqrt(1 << 63) == 3_037_000_499
+    let edge = U32_MAX_AS_U64 * U32_MAX_AS_U64
+    assert exact_isqrt(edge) == U32_MAX_AS_U64
+    assert exact_isqrt(edge - 1) == U32_MAX_AS_U64 - 1
+    for shift in 1..32 {
+        for k in [(1u64 << shift) - 1, 1u64 << shift, (1u64 << shift) + 1] {
+            assert exact_isqrt(k * k) == k
+            assert exact_isqrt(k * k - 1) == k - 1
+            assert exact_isqrt(k * k + 1) == k
+        }
+    }
+    let rng = std.rand.seeded(5)
+    for _i in 0..100_000 {
+        let n = rng.below(std.u64.MAX)
+        assert is_floor_sqrt(exact_isqrt(n), n)
+        let k = 1 + rng.below(U32_MAX_AS_U64)
+        assert exact_isqrt(k * k) == k
+        assert exact_isqrt(k * k - 1) == k - 1
+    }
+}
+
+test "fsqrt plus one step down matches exact_isqrt below 2^63" {
+    let rng = std.rand.seeded(9)
+    for _i in 0..100_000 {
+        let k = 1 + rng.below(3_037_000_499)
+        for n in [k * k - 1, k * k, k * k + 1, rng.below(1 << 63)] {
+            let guess = n.to_f64().sqrt().to_u64()
+            let r: u64 = if guess * guess > n { guess - 1 } else { guess }
+            assert r == exact_isqrt(n)
+        }
+    }
+}
