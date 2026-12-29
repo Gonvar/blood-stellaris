@@ -15,7 +15,8 @@
 
 #define SYMBOLS(X) \
     X(bs_init) X(bs_shutdown) X(bs_should_render_midtick) X(bs_get_stats) \
-    X(bs_get_site_calls) X(bs_graph_new) X(bs_graph_path) X(bs_graph_free) \
+    X(bs_get_site_calls) X(bs_next_render_deadline) X(bs_set_outer_render_hz) \
+    X(bs_should_render_outer) X(bs_get_outer_stats) X(bs_graph_new) X(bs_graph_path) X(bs_graph_free) \
     X(blood_last_trap_code) X(blood_thread_enter) X(blood_thread_leave)
 
 #define DECLARE(name) static __typeof__(&name) p_##name;
@@ -70,6 +71,27 @@ static void check_throttle(void) {
     CALL_EQ(p_bs_shutdown(h), 0);
     CALL_EQ(p_bs_should_render_midtick(h, 41 * MS, 1), 1); /* dead handle fails open */
     CALL_EQ(p_bs_get_stats(h, &s), 0);
+}
+
+static void check_deadline_and_outer(void) {
+    uint64_t h = p_bs_init(100, 1), next = 99;
+    CALL_EQ(p_bs_next_render_deadline(h, 5 * MS, 1, &next), 1);
+    CHECK(next == 15 * MS);
+    CALL_EQ(p_bs_next_render_deadline(h, 6 * MS, 1, &next), 0);
+    CHECK(next == 15 * MS);
+    CALL_EQ(p_bs_set_outer_render_hz(h, 10), 1);
+    /* 1,000 gate calls per ms: the sim is running, so 10 Hz applies. */
+    uint64_t rendered = 0;
+    for (uint64_t t = 1; t <= 2000; t++)
+        rendered += p_bs_should_render_outer(h, t * MS, t * 1000);
+    CHECK(rendered >= 118 && rendered <= 122); /* ~100 free, then ~19 paced */
+    blood_stellaris_BsStats s = {0};
+    CALL_EQ(p_bs_get_outer_stats(h, &s), 1);
+    CHECK(s.allowed_calls == rendered && s.max_gap_ns == 100 * MS);
+    CALL_EQ(p_bs_shutdown(h), 1);
+    CALL_EQ(p_bs_next_render_deadline(h, 7 * MS, 1, &next), 1);
+    CHECK(next == 0);
+    CALL_EQ(p_bs_should_render_outer(h, 7 * MS, 0), 1);
 }
 
 /* A refused call returns 0 and leaves a trap record; the next call clears it. */
@@ -185,6 +207,7 @@ int main(int argc, char **argv) {
 
     check_probe();
     check_throttle();
+    check_deadline_and_outer();
     check_trap_reporting();
     check_threads();
     bench_pacer();

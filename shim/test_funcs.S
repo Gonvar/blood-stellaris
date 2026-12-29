@@ -229,3 +229,16 @@ FUNC t_bad_pcrel
     nop
     ret
     .p2align 14
+
+// void t_render(void *idler, uint64_t run_sim): bumps idler[run_sim != 0]
+FUNC t_render
+    sub     sp, sp, #32
+    stp     x29, x30, [sp, #16]
+    cmp     w1, #0
+    cset    x8, ne
+    ldr     x9, [x0, x8, lsl #3]
+    add     x9, x9, #1
+    str     x9, [x0, x8, lsl #3]
+    ldp     x29, x30, [sp, #16]
+    add     sp, sp, #32
+    ret

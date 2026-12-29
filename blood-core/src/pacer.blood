@@ -8,6 +8,17 @@ pub const MODE_THROTTLE: u32 = 1
 
 const NS_PER_SEC: u64 = 1_000_000_000
 
+/// Simulation activity is judged over windows at least this long.
+const RATE_WINDOW_NS: u64 = 100_000_000
+
+/// The sim counts as running while redraw-gate calls arrive at least this
+/// often on average (20,000 per second). A running tick makes hundreds of
+/// thousands per second; a paused game makes a handful per frame at most.
+const ACTIVE_SPACING_NS: u64 = 50_000
+
+/// How long one busy window keeps the sim marked as running.
+const ACTIVE_HOLD_NS: u64 = 500_000_000
+
 /// Distinct call sites counted separately. Later ids only show in `total_calls`.
 const MAX_SITES: u64 = 8
 
@@ -22,6 +33,23 @@ pub struct BsStats {
     pub max_gap_ns: u64
 }
 
+/// One answer for the shim's fast path.
+@derive(Copy)
+pub struct Decision {
+    pub allow: bool
+    /// Earliest time worth asking again; 0 means ask on the next call.
+    pub next_ns: u64
+}
+
+/// Pacing of the normal main loop's in-game render.
+pub struct Outer {
+    interval_ns: u64
+    window_start_ns: u64
+    window_start_calls: u64
+    active_until_ns: u64
+    pub stats: BsStats
+}
+
 @derive(Copy)
 struct SiteCount {
     id: u32
@@ -34,6 +62,7 @@ pub struct Pacer {
     mode: u32
     interval_ns: u64
     pub stats: BsStats
+    pub outer: Outer
     priv sites: Vec<SiteCount>
 }
 
@@ -43,7 +72,14 @@ pub fn Pacer.new(target_hz: u32, mode: u32) -> Pacer {
     Pacer {
         mode,
         interval_ns,
-        stats: BsStats { total_calls: 0, allowed_calls: 0, skipped_calls: 0, last_render_ns: 0, max_gap_ns: 0 },
+        stats: zero_stats(),
+        outer: Outer {
+            interval_ns: 0,
+            window_start_ns: 0,
+            window_start_calls: 0,
+            active_until_ns: 0,
+            stats: zero_stats(),
+        },
         sites: Vec.with_capacity<SiteCount>(MAX_SITES),
     }
 }
@@ -66,6 +102,68 @@ pub fn Pacer.should_render(mut p: Pacer, now_ns: u64, call_site_id: u32) -> bool
     p.stats.allowed_calls += 1
     p.stats.last_render_ns = now_ns
     true
+}
+
+/// `should_render` plus the time until which the answer stays "skip", so the
+/// shim can stop asking until then.
+pub fn Pacer.decide(mut p: Pacer, now_ns: u64, call_site_id: u32) -> Decision {
+    let allow = p.should_render(now_ns, call_site_id)
+    let next_ns: u64 = if p.mode == MODE_THROTTLE && p.interval_ns != 0 {
+        p.stats.last_render_ns + p.interval_ns
+    } else {
+        0
+    }
+    Decision { allow, next_ns }
+}
+
+/// `hz == 0` leaves the outer render alone.
+pub fn Pacer.set_outer_hz(mut p: Pacer, hz: u32) {
+    p.outer.interval_ns = if hz == 0 { 0 } else { NS_PER_SEC / hz.to_u64() }
+}
+
+/// Decides one main-loop render. `sim_calls` is the running total of redraw-gate
+/// calls. Renders are limited only while that total is climbing fast; paused
+/// games, menus and a rewound clock always render.
+pub fn Pacer.should_render_outer(mut p: Pacer, now_ns: u64, sim_calls: u64) -> bool {
+    p.outer.note_activity(now_ns, sim_calls)
+    p.outer.stats.total_calls += 1
+    let last = p.outer.stats.last_render_ns
+    let first = p.outer.stats.allowed_calls == 0
+    let rewound = now_ns < last
+    let gap: u64 = if first || rewound { 0 } else { now_ns - last }
+    let running = now_ns < p.outer.active_until_ns
+    if p.mode == MODE_THROTTLE && running && !first && !rewound && gap < p.outer.interval_ns {
+        p.outer.stats.skipped_calls += 1
+        return false
+    }
+    if gap > p.outer.stats.max_gap_ns {
+        p.outer.stats.max_gap_ns = gap
+    }
+    p.outer.stats.allowed_calls += 1
+    p.outer.stats.last_render_ns = now_ns
+    true
+}
+
+priv fn Outer.note_activity(mut o: Outer, now_ns: u64, sim_calls: u64) {
+    if now_ns < o.window_start_ns || sim_calls < o.window_start_calls {
+        o.window_start_ns = now_ns
+        o.window_start_calls = sim_calls
+        o.active_until_ns = 0
+        return
+    }
+    let elapsed = now_ns - o.window_start_ns
+    if elapsed < RATE_WINDOW_NS {
+        return
+    }
+    if sim_calls - o.window_start_calls >= elapsed / ACTIVE_SPACING_NS {
+        o.active_until_ns = now_ns + ACTIVE_HOLD_NS
+    }
+    o.window_start_ns = now_ns
+    o.window_start_calls = sim_calls
+}
+
+fn zero_stats() -> BsStats {
+    BsStats { total_calls: 0, allowed_calls: 0, skipped_calls: 0, last_render_ns: 0, max_gap_ns: 0 }
 }
 
 pub fn Pacer.site_calls(p: Pacer, call_site_id: u32) -> u64 {

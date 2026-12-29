@@ -41,6 +41,53 @@ pub fn bs_should_render_midtick(handle: u64, now_ns: u64, call_site_id: u32) -> 
     } ?? 1
 }
 
+/// `bs_should_render_midtick` plus `out_next_ns`: the earliest time worth asking
+/// again (0 = on the next call). Fails open with `out_next_ns = 0`.
+@export("bs_next_render_deadline")
+pub fn bs_next_render_deadline(handle: u64, now_ns: u64, call_site_id: u32, mut out_next_ns: u64) -> u32 {
+    out_next_ns = 0
+    let decided = std.hot.try_with_box_mut<Pacer, Decision>(handle) { p =>
+        p.decide(now_ns, call_site_id)
+    }
+    if decided is .Some(d) {
+        out_next_ns = d.next_ns
+        if d.allow { 1 } else { 0 }
+    } else {
+        1
+    }
+}
+
+/// Sets the main-loop render cadence used while the sim runs (0 = no limit).
+/// Returns 1 when `handle` was live.
+@export("bs_set_outer_render_hz")
+pub fn bs_set_outer_render_hz(handle: u64, hz: u32) -> u32 {
+    std.hot.try_with_box_mut<Pacer, u32>(handle) { p =>
+        p.set_outer_hz(hz)
+        1
+    } ?? 0
+}
+
+/// 1 = run the main loop's in-game render, 0 = skip it. `sim_calls` is the total
+/// number of redraw-gate calls so far. Fails open.
+@export("bs_should_render_outer")
+pub fn bs_should_render_outer(handle: u64, now_ns: u64, sim_calls: u64) -> u32 {
+    std.hot.try_with_box_mut<Pacer, u32>(handle) { p =>
+        if p.should_render_outer(now_ns, sim_calls) { 1 } else { 0 }
+    } ?? 1
+}
+
+/// Like `bs_get_stats`, for the main-loop render.
+@export("bs_get_outer_stats")
+pub fn bs_get_outer_stats(handle: u64, mut out: BsStats) -> u32 {
+    let found = std.hot.try_with_box_mut<Pacer, BsStats>(handle) { p => p.outer.stats }
+    if found is .Some(stats) {
+        out = stats
+        1
+    } else {
+        0
+    }
+}
+
 /// Returns 1 and fills `out`, or 0 (leaving `out` alone) for a bad handle.
 @export("bs_get_stats")
 pub fn bs_get_stats(handle: u64, mut out: BsStats) -> u32 {

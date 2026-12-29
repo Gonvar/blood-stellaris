@@ -4,7 +4,9 @@
  * Env:
  *   BS_MODE          off | probe (default) | active
  *   BS_SIM_RENDER_HZ mid-tick render rate in active mode (default 15, min 4)
- *   BS_HOOK_OFFSET   comma list of OFFSET[:gate|:entry|:call][@call_site_id]
+ *   BS_OUTER_RENDER_HZ  main-loop render rate while the sim runs (default 0 =
+ *                    leave it alone, min 4); adds the Render hook
+ *   BS_HOOK_OFFSET   comma list of OFFSET[:gate|:render|:entry|:call][@id]
  *                    (hex, relative to the image base or a 0x1000xxxxx vmaddr);
  *                    replaces the built-in table below
  *   BS_HOOK_RETVAL   x0 returned by a skipped call (default 0)
@@ -31,17 +33,21 @@
 /* ------------------------------------------------------------------------
  * HOOK TABLE - offsets from docs/re_hotspots.md. BS_HOOK_OFFSET replaces it.
  *   KIND_GATE         bool gate(void *idler, double slack): ask the game
- *                     first, then let Blood veto a "yes"
+ *                     first, then let Blood veto a "yes". Between Blood's
+ *                     deadlines it answers "no" without asking anyone
+ *   KIND_RENDER       void render(void *idler, bool run_sim): main-loop frames
+ *                     (run_sim != 0) may be skipped while the sim is running
  *   BS_HOOK_CALLSITE  patch one BL; a vetoed call returns BS_HOOK_RETVAL
  *   BS_HOOK_ENTRY     patch a prologue (all callers); same veto behaviour
  * ------------------------------------------------------------------------ */
 #define KIND_AUTO (-1)      /* BL -> call site, anything else -> entry */
 #define KIND_GATE 2
+#define KIND_RENDER 3
 
 typedef struct {
     const char *name;
     uint64_t offset;        /* from image base: vmaddr - 0x100000000 */
-    int kind;               /* bs_hook_kind, KIND_GATE or KIND_AUTO */
+    int kind;               /* bs_hook_kind, KIND_GATE, KIND_RENDER or KIND_AUTO */
     uint32_t call_site_id;
     const uint8_t *expect;  /* optional prologue bytes to verify */
     size_t expect_len;
@@ -52,9 +58,16 @@ static const uint8_t GATE_PROLOGUE[24] = {
     0xfd, 0x83, 0x00, 0x91, 0x08, 0x40, 0x60, 0x1e, 0xf3, 0x03, 0x00, 0xaa,
 };
 
+static const uint8_t RENDER_PROLOGUE[24] = {
+    0xff, 0x83, 0x04, 0xd1, 0xe9, 0x23, 0x0b, 0x6d, 0xfc, 0x6f, 0x0c, 0xa9,
+    0xfa, 0x67, 0x0d, 0xa9, 0xf8, 0x5f, 0x0e, 0xa9, 0xf6, 0x57, 0x0f, 0xa9,
+};
+
 static const hook_spec DEFAULT_HOOKS[] = {
     /* in-simulation redraw gate (re_hotspots.md 2.1) */
     { "redraw_gate", 0x973d5c, KIND_GATE, 1, GATE_PROLOGUE, sizeof GATE_PROLOGUE },
+    /* CInGameIdler::Render (2.5); only with BS_OUTER_RENDER_HZ */
+    { "ingame_render", 0x973748, KIND_RENDER, 2, RENDER_PROLOGUE, sizeof RENDER_PROLOGUE },
 };
 
 static const uint8_t STELLARIS_UUID[16] = {   /* v4.6.2 (9281) arm64 */
@@ -65,6 +78,10 @@ static const uint8_t STELLARIS_UUID[16] = {   /* v4.6.2 (9281) arm64 */
 #define TEXT_VMADDR 0x100000000ull
 #define MAX_HOOKS 8                 /* must match THUNK count in thunk.S */
 #define STATS_PERIOD_NS 5000000000ull
+/* Never coast longer than this on one decision: the pump polls macOS events. */
+#define MAX_COOLDOWN_NS 250000000ull
+/* Re-check interval after the game itself says "not due yet". */
+#define GATE_RETRY_NS 1000000ull
 
 enum { MODE_OFF = 0, MODE_PROBE = 1, MODE_ACTIVE = 2 };
 
@@ -80,6 +97,9 @@ typedef uint64_t (*bs_init_fn)(uint32_t, uint32_t);
 typedef uint32_t (*bs_shutdown_fn)(uint64_t);
 typedef uint32_t (*bs_should_fn)(uint64_t, uint64_t, uint32_t);
 typedef uint32_t (*bs_stats_fn)(uint64_t, BsStats *);
+typedef uint32_t (*bs_deadline_fn)(uint64_t, uint64_t, uint32_t, uint64_t *);
+typedef uint32_t (*bs_set_outer_fn)(uint64_t, uint32_t);
+typedef uint32_t (*bs_outer_fn)(uint64_t, uint64_t, uint64_t);
 /* Blood embedding runtime (optional in stand-in libraries). */
 typedef int32_t (*thread_enter_fn)(void);
 typedef void (*thread_leave_fn)(void);
@@ -105,6 +125,7 @@ static struct {
     unsigned nslots;
     int mode;
     uint32_t hz;
+    uint32_t outer_hz;
     uint64_t retval;
     int log_fd;
     bool armed;                 /* at least one hook installed */
@@ -114,6 +135,10 @@ static struct {
     bs_shutdown_fn blood_shutdown;
     bs_should_fn blood_should;
     bs_stats_fn blood_stats;
+    bs_deadline_fn blood_deadline;
+    bs_set_outer_fn blood_set_outer;
+    bs_outer_fn blood_outer;
+    bs_stats_fn blood_outer_stats;
     thread_leave_fn blood_leave;
     trap_code_fn blood_trap_code;
     trap_msg_fn blood_trap_msg;
@@ -140,6 +165,22 @@ static const char *trap_message(void) {
 }
 
 static hook_slot *gate_slot;   /* at most one KIND_GATE hook */
+static hook_slot *render_slot; /* at most one KIND_RENDER hook */
+
+/* Gate fast-path state: written by the main thread only, so plain. */
+static pthread_t g_main_thread;
+static uint64_t g_gate_next_ticks;  /* cntvct deadline; 0 = no cooldown */
+static uint64_t g_gate_calls;       /* main-thread gate calls */
+static uint64_t g_gate_fast_skips;  /* ...of which answered on the fast path */
+static uint64_t g_cnt_hz;
+
+/* The ARM virtual counter: one register read, cheap enough for every call. */
+static inline uint64_t ticks_now(void) { return __builtin_arm_rsr64("cntvct_el0"); }
+
+static void cool_down(uint64_t ns) {
+    if (ns > MAX_COOLDOWN_NS) ns = MAX_COOLDOWN_NS;
+    g_gate_next_ticks = ticks_now() + ns * g_cnt_hz / 1000000000ull;
+}
 
 static void log_stats(const char *why) {
     static const char *const modes[] = { "off", "probe", "active" };
@@ -149,27 +190,35 @@ static void log_stats(const char *why) {
         logf_("stats(%s) mode=%s hook=%s@0x%llx id=%u total=%llu passed=%llu "
               "skipped=%llu off_main=%llu", why, modes[G.mode], s->spec.name,
               (unsigned long long)s->spec.offset, s->spec.call_site_id,
-              (unsigned long long)atomic_load(&s->total),
+              (unsigned long long)(atomic_load(&s->total) +
+                                   (s == gate_slot ? g_gate_calls : 0)),
               (unsigned long long)atomic_load(&s->passed),
               (unsigned long long)atomic_load(&s->skipped),
               (unsigned long long)atomic_load(&s->off_main));
     }
+    if (gate_slot)
+        logf_("stats(%s) gate fast_skips=%llu", why, (unsigned long long)g_gate_fast_skips);
+    if (!G.blood_handle || !pthread_main_np()) return;
     BsStats st = { 0 };
-    if (G.blood_stats && G.blood_handle && pthread_main_np() &&
-        G.blood_stats(G.blood_handle, &st))
+    if (G.blood_stats && G.blood_stats(G.blood_handle, &st))
         logf_("stats(%s) blood total=%llu allowed=%llu skipped=%llu max_gap_ms=%.2f",
+              why, (unsigned long long)st.total_calls,
+              (unsigned long long)st.allowed_calls,
+              (unsigned long long)st.skipped_calls, st.max_gap_ns / 1e6);
+    if (render_slot && G.blood_outer_stats && G.blood_outer_stats(G.blood_handle, &st))
+        logf_("stats(%s) outer total=%llu allowed=%llu skipped=%llu max_gap_ms=%.2f",
               why, (unsigned long long)st.total_calls,
               (unsigned long long)st.allowed_calls,
               (unsigned long long)st.skipped_calls, st.max_gap_ns / 1e6);
 }
 
-/* Main thread only: should this redraw happen? Fails open. */
-static bool blood_allows(const hook_slot *s, uint64_t now) {
-    if (!G.blood_should || !G.blood_handle || atomic_load(&G.stopping)) return true;
-    if (G.blood_should(G.blood_handle, now, s->spec.call_site_id) != 0) return true;
+static bool blood_live(void) {
+    return G.blood_handle && !atomic_load(&G.stopping);
+}
 
-    /* A trapped Blood export returns 0, which must not read as "skip": that
-     * would freeze rendering. */
+/* What a "0" from Blood means. A trapped export also returns 0, which must not
+ * read as "skip": that would freeze rendering. */
+static bool allow_after_veto(void) {
     if (G.blood_trap_code && G.blood_trap_code() != 0) {
         if (!G.trap_logged) {
             G.trap_logged = true;
@@ -178,6 +227,13 @@ static bool blood_allows(const hook_slot *s, uint64_t now) {
         return true;
     }
     return G.mode != MODE_ACTIVE;       /* probe never skips */
+}
+
+/* Main thread only: should this redraw happen? Fails open. */
+static bool blood_allows(const hook_slot *s, uint64_t now) {
+    if (!G.blood_should || !blood_live()) return true;
+    return G.blood_should(G.blood_handle, now, s->spec.call_site_id) != 0 ||
+           allow_after_veto();
 }
 
 static void count(_Atomic uint64_t *c) {
@@ -224,22 +280,82 @@ hook_decision bs_hook_decide(uint32_t index) {
  */
 typedef bool (*redraw_gate_fn)(void *idler, double slack_sec);
 
-static bool gate_detour(void *idler, double slack_sec) {
+/*
+ * The deadline expired (or none is set). The game's gate only reads (clock,
+ * two settings, the last-present timestamp; re_hotspots.md 2.1), so not calling
+ * it on the fast path changes no game state.
+ */
+__attribute__((noinline))
+static bool gate_slow(void *idler, double slack_sec) {
     hook_slot *s = gate_slot;
-    const bool due = ((redraw_gate_fn)s->original)(idler, slack_sec);
-    count(&s->total);
-    if (!pthread_main_np()) {
+    const bool active = G.mode == MODE_ACTIVE;
+    g_gate_next_ticks = 0;
+    if (!((redraw_gate_fn)s->original)(idler, slack_sec)) {
+        /* Right after a present the game says "no" for up to 1/fps. */
+        if (active) cool_down(GATE_RETRY_NS);
+        return false;
+    }
+
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    bool allow = true;
+    if (G.blood_deadline && blood_live()) {
+        uint64_t next_ns = 0;
+        allow = G.blood_deadline(G.blood_handle, now, s->spec.call_site_id,
+                                 &next_ns) != 0 || allow_after_veto();
+        if (active && next_ns > now) cool_down(next_ns - now);
+    }
+    count(allow ? &s->passed : &s->skipped);
+    maybe_log_stats(now);
+    return allow;
+}
+
+/*
+ * passed     = "redraw now" answers returned to the game
+ * skipped    = redraws the game wanted and Blood vetoed
+ * fast_skips = "no" answers given while Blood's deadline had not arrived
+ */
+static bool gate_detour(void *idler, double slack_sec) {
+    if (__builtin_expect(pthread_self() != g_main_thread, 0)) {
+        hook_slot *s = gate_slot;
+        const bool due = ((redraw_gate_fn)s->original)(idler, slack_sec);
+        count(&s->total);
         count(&s->off_main);
         if (due) count(&s->passed);
         return due;
     }
-    if (!due) return false;
+    g_gate_calls++;
+    if (__builtin_expect(ticks_now() < g_gate_next_ticks, 1)) {
+        g_gate_fast_skips++;
+        return false;
+    }
+    return gate_slow(idler, slack_sec);
+}
 
-    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-    const bool allow = blood_allows(s, now);
-    count(allow ? &s->passed : &s->skipped);
-    maybe_log_stats(now);
-    return allow;
+/* x1 is forwarded whole: the game tests all of w1. */
+typedef void (*render_fn)(void *idler, uint64_t run_sim);
+
+/*
+ * run_sim != 0 is the normal main loop. Skipping it matches the early return
+ * Render takes itself when its fps cap says "not yet". Mid-tick pump frames
+ * (run_sim == 0) are already paced by the gate and always run.
+ */
+static void render_detour(void *idler, uint64_t run_sim) {
+    hook_slot *s = render_slot;
+    count(&s->total);
+    if (pthread_self() != g_main_thread) {
+        count(&s->off_main);
+    } else if ((uint32_t)run_sim && G.blood_outer && blood_live()) {
+        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        const bool allow = G.blood_outer(G.blood_handle, now, g_gate_calls) != 0 ||
+                           allow_after_veto();
+        maybe_log_stats(now);
+        if (!allow) {
+            count(&s->skipped);
+            return;
+        }
+    }
+    count(&s->passed);
+    ((render_fn)s->original)(idler, run_sim);
 }
 
 /* ---- configuration ------------------------------------------------------ */
@@ -251,7 +367,7 @@ static const char *env_or(const char *name, const char *fallback) {
 
 static bool env_flag(const char *name) { return strcmp(env_or(name, "0"), "1") == 0; }
 
-/* OFFSET[:entry|:call][@id],... ; returns false on any malformed item. */
+/* OFFSET[:gate|:render|:entry|:call][@id],... ; returns false on any malformed item. */
 static bool parse_offsets(const char *list) {
     char copy[512];
     if (strlen(list) >= sizeof copy) return false;
@@ -265,6 +381,7 @@ static bool parse_offsets(const char *list) {
         if (off >= TEXT_VMADDR) off -= TEXT_VMADDR;
         int kind = KIND_AUTO;
         if (strncmp(end, ":gate", 5) == 0) { kind = KIND_GATE; end += 5; }
+        else if (strncmp(end, ":render", 7) == 0) { kind = KIND_RENDER; end += 7; }
         else if (strncmp(end, ":entry", 6) == 0) { kind = BS_HOOK_ENTRY; end += 6; }
         else if (strncmp(end, ":call", 5) == 0) { kind = BS_HOOK_CALLSITE; end += 5; }
         uint32_t id = G.nslots + 1;
@@ -298,11 +415,19 @@ static void load_blood(void) {
     G.blood_shutdown = (bs_shutdown_fn)dlsym(lib, "bs_shutdown");
     G.blood_should = (bs_should_fn)dlsym(lib, "bs_should_render_midtick");
     G.blood_stats = (bs_stats_fn)dlsym(lib, "bs_get_stats");
-    if (!init || !G.blood_shutdown || !G.blood_should || !G.blood_stats) {
+    G.blood_deadline = (bs_deadline_fn)dlsym(lib, "bs_next_render_deadline");
+    G.blood_set_outer = (bs_set_outer_fn)dlsym(lib, "bs_set_outer_render_hz");
+    G.blood_outer = (bs_outer_fn)dlsym(lib, "bs_should_render_outer");
+    G.blood_outer_stats = (bs_stats_fn)dlsym(lib, "bs_get_outer_stats");
+    if (!init || !G.blood_shutdown || !G.blood_should || !G.blood_stats ||
+        !G.blood_deadline || !G.blood_set_outer || !G.blood_outer ||
+        !G.blood_outer_stats) {
         logf_("Blood library %s is missing bs_* symbols: passing through", path);
         G.blood_should = NULL;
         G.blood_stats = NULL;
         G.blood_shutdown = NULL;
+        G.blood_deadline = NULL;
+        G.blood_outer = NULL;
         return;
     }
     G.blood_trap_code = (trap_code_fn)dlsym(lib, "blood_last_trap_code");
@@ -319,7 +444,11 @@ static void load_blood(void) {
     G.blood_handle = init(G.hz, blood_mode);
     if (!G.blood_handle) logf_("bs_init failed (%s): every call passes through",
                                trap_message());
-    else logf_("Blood loaded from %s (hz=%u blood_mode=%u)", path, G.hz, blood_mode);
+    else {
+        if (G.outer_hz) G.blood_set_outer(G.blood_handle, G.outer_hz);
+        logf_("Blood loaded from %s (hz=%u outer_hz=%u blood_mode=%u)", path, G.hz,
+              G.outer_hz, blood_mode);
+    }
 }
 
 static bool install_hook(unsigned index, const bs_image_info *img) {
@@ -350,6 +479,15 @@ static bool install_hook(unsigned index, const bs_image_info *img) {
         rc = bs_hook_install_entry(&s->hook, (void *)addr, (void *)gate_detour,
                                    &s->original, img->text_end);
         if (rc != BS_HOOK_OK) gate_slot = NULL;
+    } else if (kind == KIND_RENDER) {
+        if (render_slot) {
+            logf_("hook %s@0x%llx refused: only one render hook", s->spec.name, off);
+            return false;
+        }
+        render_slot = s;
+        rc = bs_hook_install_entry(&s->hook, (void *)addr, (void *)render_detour,
+                                   &s->original, img->text_end);
+        if (rc != BS_HOOK_OK) render_slot = NULL;
     } else if (kind == BS_HOOK_CALLSITE) {
         rc = bs_hook_install_call(&s->hook, (void *)addr, (void *)THUNKS[index],
                                   &s->original);
@@ -362,7 +500,7 @@ static bool install_hook(unsigned index, const bs_image_info *img) {
         return false;
     }
     logf_("hook %s@0x%llx installed (%s, id=%u)", s->spec.name, off,
-          kind == KIND_GATE ? "gate" : kind == BS_HOOK_CALLSITE ? "call site" : "entry",
+          kind == KIND_GATE ? "gate" : kind == KIND_RENDER ? "render" : kind == BS_HOOK_CALLSITE ? "call site" : "entry",
           s->spec.call_site_id);
     return true;
 }
@@ -399,10 +537,17 @@ static void setup(void) {
         hz = 4;
     }
     G.hz = (uint32_t)hz;
+    long outer = strtol(env_or("BS_OUTER_RENDER_HZ", "0"), NULL, 10);
+    if (outer < 0 || outer > 1000) outer = 0;
+    /* A slower outer render would look frozen. */
+    if (outer > 0 && outer < 4) outer = 4;
+    G.outer_hz = (uint32_t)outer;
+    g_main_thread = pthread_self();     /* constructors run on the main thread */
+    g_cnt_hz = __builtin_arm_rsr64("cntfrq_el0");
     G.retval = strtoull(env_or("BS_HOOK_RETVAL", "0"), NULL, 0);
 
-    logf_("loaded: base=%p slide=0x%lx mode=%s hz=%u", (const void *)img.base,
-          (unsigned long)img.slide, mode, G.hz);
+    logf_("loaded: base=%p slide=0x%lx mode=%s hz=%u outer_hz=%u", (const void *)img.base,
+          (unsigned long)img.slide, mode, G.hz, G.outer_hz);
     if (G.mode == MODE_OFF) return;
 
     const char *offsets = getenv("BS_HOOK_OFFSET");
@@ -413,7 +558,8 @@ static void setup(void) {
         }
     } else {
         for (size_t i = 0; i < sizeof DEFAULT_HOOKS / sizeof *DEFAULT_HOOKS; i++)
-            if (DEFAULT_HOOKS[i].offset) G.slots[G.nslots++].spec = DEFAULT_HOOKS[i];
+            if (DEFAULT_HOOKS[i].kind != KIND_RENDER || G.outer_hz)
+                G.slots[G.nslots++].spec = DEFAULT_HOOKS[i];
     }
     if (!G.nslots) {
         logf_("no hook offsets configured (set BS_HOOK_OFFSET): nothing patched");

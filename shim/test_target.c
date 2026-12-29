@@ -3,6 +3,7 @@
  *   test_target --offsets            print hook offsets (hex) and exit
  *   test_target off|probe|active     run and verify behaviour
  *   test_target gate probe|active    same, for the typed redraw-gate hook
+ *   test_target render probe|active  render hook, fed by the gate hook
  */
 #include <mach-o/ldsyms.h>
 #include <stdint.h>
@@ -20,6 +21,7 @@ extern uint64_t t_hot(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t
 extern uint64_t t_adrp(uint64_t), t_caller(uint64_t);
 extern void t_callsite(void);
 extern bool t_gate(const uint64_t *due, double slack);
+extern void t_render(uint64_t counts[2], uint64_t run_sim);
 
 typedef uint64_t (*hot_fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
                            uint64_t, uint64_t, uint64_t, uint64_t, double, double);
@@ -54,17 +56,53 @@ static int run_gate(const char *mode) {
         : yes == due_n);
     printf("test_target gate %s: calls=%llu due=%llu allowed=%llu: %s\n", mode,
            calls, due_n, yes, ok ? "PASS" : "FAIL");
+
+    /* Cost per call when the game is spinning on the gate. */
+    const uint64_t n = 20000000;
+    due = 1;
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    for (uint64_t i = 0; i < n; i++) (void)gate(&due, 0.001);
+    printf("test_target gate %s: %.2f ns/call\n", mode,
+           (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / (double)n);
+    return !ok;
+}
+
+/* One second each: a quiet (paused) game, then a spinning simulation. */
+static int run_render(const char *mode) {
+    static bool (*volatile gate)(const uint64_t *, double) = t_gate;
+    static void (*volatile render)(uint64_t *, uint64_t) = t_render;
+    uint64_t due = 0, paused[2] = { 0 }, running[2] = { 0 }, frames[2] = { 0 };
+    for (int phase = 0; phase < 2; phase++) {
+        uint64_t *counts = phase ? running : paused;
+        const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start < 1000000000ull) {
+            for (int i = 0; i < (phase ? 2000 : 1); i++) (void)gate(&due, 0.001);
+            render(counts, 1);
+            render(counts, 0);
+            frames[phase]++;
+            usleep(1000);
+        }
+    }
+    /* Pump frames (run_sim == 0) are never skipped. */
+    bool ok = paused[0] == frames[0] && running[0] == frames[1] && paused[1] == frames[0];
+    /* 10 Hz for one second, after up to ~100 ms of detection. */
+    ok &= strcmp(mode, "active") == 0 ? running[1] >= 8 && running[1] <= 120
+                                      : running[1] == frames[1];
+    printf("test_target render %s: paused %llu/%llu running %llu/%llu: %s\n", mode,
+           paused[1], frames[0], running[1], frames[1], ok ? "PASS" : "FAIL");
     return !ok;
 }
 
 int main(int argc, char **argv) {
     const uintptr_t base = (uintptr_t)&_mh_execute_header;
     if (argc > 1 && strcmp(argv[1], "--offsets") == 0) {
-        printf("%lx %lx %lx %lx\n", (uintptr_t)t_hot - base, (uintptr_t)t_adrp - base,
-               (uintptr_t)t_callsite - base, (uintptr_t)t_gate - base);
+        printf("%lx %lx %lx %lx %lx\n", (uintptr_t)t_hot - base, (uintptr_t)t_adrp - base,
+               (uintptr_t)t_callsite - base, (uintptr_t)t_gate - base,
+               (uintptr_t)t_render - base);
         return 0;
     }
     if (argc > 2 && strcmp(argv[1], "gate") == 0) return run_gate(argv[2]);
+    if (argc > 2 && strcmp(argv[1], "render") == 0) return run_render(argv[2]);
     const char *mode = argc > 1 ? argv[1] : "off";
     const int active = strcmp(mode, "active") == 0;
     int failures = 0;

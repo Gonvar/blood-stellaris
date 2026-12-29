@@ -111,3 +111,64 @@ test "invalid graphs are refused" {
     assert bs_graph_new(2, ok, none, none, 0, 0) == 0
     assert bs_graph_new(2, ok, none, none, MAX_COST + 1, 100) == 0
 }
+
+test "the deadline matches the next render the pacer would allow" {
+    let h = bs_init(100, MODE_THROTTLE)
+    let next: u64 = 99
+    assert bs_next_render_deadline(h, 5 * MS, 1, mut next) == 1
+    assert next == 15 * MS
+    assert bs_next_render_deadline(h, 6 * MS, 1, mut next) == 0
+    assert next == 15 * MS
+    assert bs_next_render_deadline(h, next, 1, mut next) == 1
+    assert next == 25 * MS
+    assert bs_shutdown(h) == 1
+    assert bs_next_render_deadline(h, 26 * MS, 1, mut next) == 1
+    assert next == 0
+}
+
+test "probe mode gives no deadline" {
+    let h = bs_init(100, MODE_PROBE)
+    let next: u64 = 99
+    assert bs_next_render_deadline(h, 5 * MS, 1, mut next) == 1
+    assert next == 0
+    assert bs_next_render_deadline(h, 6 * MS, 1, mut next) == 1
+    assert next == 0
+    assert bs_shutdown(h) == 1
+}
+
+test "outer renders are paced only while the sim is running" {
+    let h = bs_init(4, MODE_THROTTLE)
+    assert bs_set_outer_render_hz(h, 10) == 1
+    // Paused: one gate call per millisecond is far below the threshold.
+    for t in 1..1001 {
+        assert bs_should_render_outer(h, t * MS, t) == 1
+    }
+    // Running: 1,000 gate calls per millisecond.
+    let rendered: u64 = 0
+    for t in 1001..2001 {
+        rendered += bs_should_render_outer(h, t * MS, t * 1000).to_u64()
+    }
+    // At most ~100 ms of detection lag, then one render per 100 ms.
+    assert rendered >= 9 && rendered <= 110
+    // Paused again: the hold expires within 500 ms.
+    for t in 2001..2601 {
+        let _ = bs_should_render_outer(h, t * MS, 2_000_000)
+    }
+    for t in 2601..2700 {
+        assert bs_should_render_outer(h, t * MS, 2_000_000) == 1
+    }
+    assert bs_shutdown(h) == 1
+}
+
+test "outer pacing is off without a rate, and in probe mode" {
+    let off = bs_init(4, MODE_THROTTLE)
+    let probe = bs_init(4, MODE_PROBE)
+    assert bs_set_outer_render_hz(probe, 10) == 1
+    for t in 1..1001 {
+        assert bs_should_render_outer(off, t * MS, t * 1000) == 1
+        assert bs_should_render_outer(probe, t * MS, t * 1000) == 1
+    }
+    assert bs_shutdown(off) == 1
+    assert bs_shutdown(probe) == 1
+    assert bs_set_outer_render_hz(off, 10) == 0
+}

@@ -10,7 +10,7 @@ fail() { echo "FAIL: $*"; cat "$LOG"; exit 1; }
 
 ./test_hook
 
-read -r HOT ADRP SITE GATE <<<"$(./test_target --offsets)"
+read -r HOT ADRP SITE GATE RENDER <<<"$(./test_target --offsets)"
 OFFSETS="$HOT:entry,$ADRP,$SITE"
 
 run() { # mode blood_lib [extra env assignments are read from the caller]
@@ -48,6 +48,13 @@ for m in probe active; do
     run "$m" "$STUB" "gate $m" || fail "gate $m"
     grep -q ' installed (gate' "$LOG" || fail "gate: not installed"
 done
+OFFSETS="$GATE:gate,$RENDER:render"
+for m in probe active; do
+    BS_OUTER_RENDER_HZ=10 run "$m" "$STUB" "render $m" || fail "render $m"
+    grep -q ' installed (render' "$LOG" || fail "render: not installed"
+done
+BS_STUB_TRAP=1 BS_OUTER_RENDER_HZ=10 run active "$STUB" "render probe" ||
+    fail "trapping Blood must not skip renders"
 OFFSETS="$all"
 
 # Dry run: patches, then exits before main() prints anything.
@@ -60,7 +67,9 @@ if [ -f "$REAL" ]; then
     run probe "$REAL" || fail "real blood probe"
     run active "$REAL" || fail "real blood active"
     ! grep -Eq 'bs_init failed|Blood trapped' "$LOG" || fail "real blood errored"
-    OFFSETS="$GATE:gate"; run active "$REAL" "gate active" >/dev/null || fail "real blood gate"
+    OFFSETS="$GATE:gate"; run active "$REAL" "gate active" || fail "real blood gate"
+    OFFSETS="$GATE:gate,$RENDER:render"
+    BS_OUTER_RENDER_HZ=10 run active "$REAL" "render active" || fail "real blood render"
     grep -E 'Blood|stats\(exit\)' "$LOG" | sed 's/^/    /'
 else
     echo "(build/libblood_stellaris.dylib not present: tested with stub only)"
