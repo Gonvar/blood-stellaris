@@ -26,7 +26,8 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                                  [--deadline-cut|--no-deadline-cut]
                                  [--sim-share F] [--prefer fps|speed]
                                  [--play60-max] [--particle-cap N] [--trail-thin K]
-                                 [--half-rate-fx] [--mesh-batch] [--mesh-instance]
+                                 [--half-rate-fx] [--mesh-batch]
+                                 [--mesh-instance|--no-mesh-instance]
                                  [--mesh-lod-px F] [--mesh-lod-ratio F]
                                  [--mesh-lod-max-r F] [--no-target-memo]
                                  [-- game args...]
@@ -58,16 +59,19 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
   --coalesce-events  poll OS events at most every 16 ms between batched ticks
                    (BS_COALESCE_EVENTS=1)
   --no-vsync       force the GL swap interval to 0 (BS_NO_VSYNC=1)
-  --play60         --active --hz 60 --target-fps 60 --coalesce-events --no-vsync
+  --play60         100% lossless 60 FPS Fastest-speed play (lossless visuals;
+              --opinion-cache makes the sim not bit-identical). Sets:
+              --active --hz 60 --target-fps 60 --coalesce-events --no-vsync
                    --phase2 --gl-orphan --no-target-copy --cursor-dedup
                    --gl-single-data --mesh-sort --no-idle-sleep
                    --chunk-opt --target-memo --country-pair-memo --damage-memo
-                   --deadline-cut and BS_GL_ORPHAN_ALL=1
+                   --deadline-cut --mesh-instance and BS_GL_ORPHAN_ALL=1
                    and BS_EMITTER_GUARD=1 (drop dead emitters before drawing)
                    A BS_* variable set to 0 still wins, e.g. BS_GL_ORPHAN=0
-  --play60-max     --play60 --mesh-lod --mesh-lod-max-r 1.35 --mesh-batch
-                   --particle-cap 120 --trail-thin 4 --sim-share 0.30: most FPS
-                   in big battles, fewer effects and turrets; ship hulls stay
+  --play60-max     3,200-ship mega-battle preset, 100% ship hulls visible:
+              --play60 --mesh-lod --mesh-lod-max-r 1.35 --mesh-batch
+              --particle-cap 120 --trail-thin 4 --sim-share 0.30
+              (most FPS in big battles; fewer effects and turrets)
   --particle-cap N after N particle batches in a frame, add no more emitters
                    (0 = off; BS_PARTICLE_CAP)
   --trail-thin K   with over 100 trails, draw 1 in K (0 = off; BS_TRAIL_THIN)
@@ -75,7 +79,8 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                    with the full time step (BS_HALF_RATE_FX=1)
   --mesh-batch     draw rigid groups sub-mesh first (BS_MESH_BATCH=1)
   --mesh-instance  draw identical rigid ships instanced (BS_MESH_INSTANCE=1;
-                   opt-in; BS_DUMP_SHADERS=dir saves the shaders)
+              on in --play60; BS_DUMP_SHADERS=dir saves the shaders)
+  --no-mesh-instance  BS_MESH_INSTANCE=0, also from --play60/--play60-max
   --mesh-lod-px F / --mesh-lod-ratio F / --mesh-lod-max-r F
                    BS_MESH_LOD_PX / _RATIO / _MAX_R
   --gl-orphan      orphan the trail/particle vertex buffers before each upload
@@ -140,7 +145,7 @@ mbatch="${BS_MESH_BATCH:-0}" minst="${BS_MESH_INSTANCE:-0}" eguard="${BS_EMITTER
 pcap="${BS_PARTICLE_CAP:-0}" tthin="${BS_TRAIL_THIN:-0}" halffx="${BS_HALF_RATE_FX:-0}"
 lodpx="${BS_MESH_LOD_PX:-}" lodratio="${BS_MESH_LOD_RATIO:-}" lodmaxr="${BS_MESH_LOD_MAX_R:-}"
 # Explicit flags, applied after the loop so that a later preset cannot undo them.
-o_pcap="" o_tthin="" o_share="" no_tmemo=0
+o_pcap="" o_tthin="" o_share="" no_tmemo=0 no_minst=0
 threads="" no_orphan=0 keep_copy=0 no_cursor=0 no_msort=0 no_single=0 keep_sleep=0
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -186,6 +191,7 @@ while [ $# -gt 0 ]; do
         --half-rate-fx) halffx=1 ;;
         --mesh-batch) mbatch=1 ;;
         --mesh-instance) minst=1 ;;
+        --no-mesh-instance) no_minst=1 ;;
         --mesh-lod-px) [ $# -ge 2 ] || { usage >&2; exit 2; }; lodpx="$2"; shift ;;
         --mesh-lod-ratio) [ $# -ge 2 ] || { usage >&2; exit 2; }; lodratio="$2"; shift ;;
         --mesh-lod-max-r) [ $# -ge 2 ] || { usage >&2; exit 2; }; lodmaxr="$2"; shift ;;
@@ -209,7 +215,7 @@ while [ $# -gt 0 ]; do
                   msort="${BS_MESH_SORT:-1}" nosleep="${BS_NO_IDLE_SLEEP:-1}"
                   chunk="${BS_CHUNK_OPT:-1}" pmemo="${BS_COUNTRY_PAIR_MEMO:-1}"
                   dmemo="${BS_DAMAGE_MEMO:-1}" deadline="${BS_DEADLINE_CUT:-1}"
-                  tmemo="${BS_TARGET_MEMO:-1}" ;;
+                  tmemo="${BS_TARGET_MEMO:-1}" minst="${BS_MESH_INSTANCE:-1}" ;;
         --chunk-opt) chunk=1 ;;
         --no-chunk-opt) no_chunk=1 ;;
         --ship-chunk) [ $# -ge 2 ] || { usage >&2; exit 2; }; schunk="$2"; shift ;;
@@ -240,6 +246,7 @@ done
 [ "$no_pmemo" = 0 ] || pmemo=0
 [ "$no_deadline" = 0 ] || deadline=0
 [ "$no_tmemo" = 0 ] || tmemo=0
+[ "$no_minst" = 0 ] || minst=0
 pcap="${o_pcap:-$pcap}" tthin="${o_tthin:-$tthin}" share="${o_share:-$share}"
 [[ "$pcap" =~ ^[0-9]{1,6}$ ]] || { echo "--particle-cap must be a count (0 = off)" >&2; exit 2; }
 [[ "$tthin" =~ ^[0-9]{1,4}$ ]] || { echo "--trail-thin must be 0-1000" >&2; exit 2; }

@@ -1,6 +1,6 @@
 # Hyper swarm benchmark (Stellaris Corona Borealis v4.6.2)
 
-**Status: design names, effects and counts checked against the local files. Not yet run in-game.**
+**Status: verified live in-game on Corona Borealis v4.6.2 (see `docs/benchmark_results.md` for vanilla vs optimized FPS results).**
 
 | File | Does |
 |---|---|

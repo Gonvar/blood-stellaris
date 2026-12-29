@@ -26,9 +26,15 @@ usage: auto_bench.sh [--save TITLE] [--mode probe|active|turbo] [--hz N]
                      [--deadline-cut|--no-deadline-cut]
                      [--sim-share F] [--prefer fps|speed]
                      [--play60-max] [--particle-cap N] [--trail-thin K]
-                     [--half-rate-fx] [--mesh-batch] [--mesh-instance]
+                     [--half-rate-fx] [--mesh-batch]
+                     [--mesh-instance|--no-mesh-instance]
                      [--mesh-lod-px F] [--mesh-lod-ratio F] [--mesh-lod-max-r F]
                      [--no-target-memo]
+  --play60         100% lossless 60 FPS Fastest-speed play (mesh instancing on;
+                   lossless visuals, sim not bit-identical: opinion cache)
+  --play60-max     3,200-ship mega-battle preset, 100% ship hulls visible
+                   (fewer effects and turrets)
+  --no-mesh-instance  turn instancing off, also in the presets
   --save PATH      save to load, relative to the user dir (.sav optional)
   --mode M         probe (vanilla behaviour, default) | active | turbo
   --hz N           mid-tick render rate (launcher default if omitted)
@@ -62,7 +68,7 @@ while [ $# -gt 0 ]; do
         --chunk-opt|--no-chunk-opt|--target-memo|--target-memo-shadow|\
         --country-pair-memo|--no-country-pair-memo|--damage-memo|--damage-memo-shadow|\
         --deadline-cut|--no-deadline-cut|--play60-max|--half-rate-fx|--mesh-batch|\
-        --mesh-instance|--no-target-memo)
+        --mesh-instance|--no-mesh-instance|--no-target-memo)
             extra+=("$1") ;;
         --target-fps|--warp-min|--warp-max|--threads|--ship-chunk|--sim-share|--prefer|\
         --particle-cap|--trail-thin|--mesh-lod-px|--mesh-lod-ratio|--mesh-lod-max-r)

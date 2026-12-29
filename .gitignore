@@ -7,6 +7,7 @@ build/
 *.o
 *.dSYM/
 shim/test_target
+shim/test_inst
 blood-core/tests_c/smoke_test
 blood-core/.blood/
 
