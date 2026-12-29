@@ -7,6 +7,7 @@ usage() {
     cat <<'EOF'
 usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                                  [--outer-hz N] [--offset SPEC] [--check]
+                                 [--auto-cmd CMD]
                                  [-- game args...]
   --vanilla   no injection at all
   --probe     hook and count, every call passes through (default)
@@ -19,12 +20,15 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
   --offset S  OFFSET[:gate|:render|:entry|:call][@id],...  (hex; replaces the
               built-in hooks: redraw gate +0x973d5c, render +0x973748)
   --check     install the hooks and exit before the game starts
+  --auto-cmd C  run console command(s) C (';'-separated) once the save has
+              loaded (same as BS_AUTO_CMD; not with --vanilla)
+  -- ARGS     passed to the game, e.g. -- -continuelastsave
 Env: STELLARIS_DIR overrides the Steam install directory.
 Log: /tmp/blood_stellaris.log
 EOF
 }
 
-mode=probe hz=15 turbo=0 outer="" check=0 offset="${BS_HOOK_OFFSET:-}"
+mode=probe hz=15 turbo=0 outer="" check=0 offset="${BS_HOOK_OFFSET:-}" auto="${BS_AUTO_CMD:-}"
 while [ $# -gt 0 ]; do
     case "$1" in
         --vanilla) mode=vanilla turbo=0 ;;
@@ -35,6 +39,7 @@ while [ $# -gt 0 ]; do
         --hz) [ $# -ge 2 ] || { usage >&2; exit 2; }; hz="$2"; shift ;;
         --offset) [ $# -ge 2 ] || { usage >&2; exit 2; }; offset="$2"; shift ;;
         --check) check=1 ;;
+        --auto-cmd) [ $# -ge 2 ] || { usage >&2; exit 2; }; auto="$2"; shift ;;
         -h|--help) usage; exit 0 ;;
         --) shift; break ;;
         *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -70,6 +75,7 @@ export SteamAppId=281990 SteamGameId=281990
 args=(-gdpr-compliant "$@")
 
 if [ "$mode" = vanilla ]; then
+    [ -z "$auto" ] || { echo "--auto-cmd/BS_AUTO_CMD needs the shim; use --probe" >&2; exit 2; }
     unset DYLD_INSERT_LIBRARIES
     cd "$game"
     exec "$bin" "${args[@]}"
@@ -80,7 +86,7 @@ shim="$root/build/libstellaris_hook.dylib"
 [ -f "$root/build/libblood_stellaris.dylib" ] || [ -n "${BS_BLOOD_LIB:-}" ] ||
     echo "warning: build/libblood_stellaris.dylib missing; nothing will be throttled" >&2
 
-export BS_MODE="$mode" BS_SIM_RENDER_HZ="$hz" BS_OUTER_RENDER_HZ="$outer" BS_HOOK_OFFSET="$offset"
+export BS_MODE="$mode" BS_SIM_RENDER_HZ="$hz" BS_OUTER_RENDER_HZ="$outer" BS_HOOK_OFFSET="$offset" BS_AUTO_CMD="$auto"
 if [ "$check" = 1 ]; then export BS_DRY_RUN=1; else unset BS_DRY_RUN; fi
 unset BS_SKIP_UUID_CHECK
 

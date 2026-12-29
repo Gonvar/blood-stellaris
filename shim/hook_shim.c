@@ -14,11 +14,17 @@
  *   BS_LOG_PATH      default /tmp/blood_stellaris.log
  *   BS_DRY_RUN       1 = install hooks, report, _exit before main()
  *   BS_SKIP_UUID_CHECK  1 = allow any binary (tests only)
+ *   BS_AUTO_CMD      console command(s), ';'-separated, run once on the main
+ *                    thread after the save has rendered (default unset = off);
+ *                    adds the Render hook. SIGTERM then logs stats and _exits
+ *   BS_AUTO_CMD_FRAMES    in-game frames before firing (default 120)
+ *   BS_AUTO_CMD_DELAY_MS  and at least this long after the first (default 5000)
  */
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdatomic.h>
@@ -36,7 +42,8 @@
  *                     first, then let Blood veto a "yes". Between Blood's
  *                     deadlines it answers "no" without asking anyone
  *   KIND_RENDER       void render(void *idler, bool run_sim): main-loop frames
- *                     (run_sim != 0) may be skipped while the sim is running
+ *                     (run_sim != 0) may be skipped while the sim is running;
+ *                     also drives BS_AUTO_CMD
  *   BS_HOOK_CALLSITE  patch one BL; a vetoed call returns BS_HOOK_RETVAL
  *   BS_HOOK_ENTRY     patch a prologue (all callers); same veto behaviour
  * ------------------------------------------------------------------------ */
@@ -66,7 +73,7 @@ static const uint8_t RENDER_PROLOGUE[24] = {
 static const hook_spec DEFAULT_HOOKS[] = {
     /* in-simulation redraw gate (re_hotspots.md 2.1) */
     { "redraw_gate", 0x973d5c, KIND_GATE, 1, GATE_PROLOGUE, sizeof GATE_PROLOGUE },
-    /* CInGameIdler::Render (2.5); only with BS_OUTER_RENDER_HZ */
+    /* CInGameIdler::Render (2.5); only with BS_OUTER_RENDER_HZ or BS_AUTO_CMD */
     { "ingame_render", 0x973748, KIND_RENDER, 2, RENDER_PROLOGUE, sizeof RENDER_PROLOGUE },
 };
 
@@ -159,6 +166,11 @@ static void logf_(const char *fmt, ...) {
     (void)!write(STDERR_FILENO, buf, (size_t)n);
 }
 
+static const char *env_or(const char *name, const char *fallback) {
+    const char *v = getenv(name);
+    return v && *v ? v : fallback;
+}
+
 static const char *trap_message(void) {
     const char *m = G.blood_trap_msg ? G.blood_trap_msg() : NULL;
     return m && *m ? m : "no trap record";
@@ -210,6 +222,128 @@ static void log_stats(const char *why) {
               why, (unsigned long long)st.total_calls,
               (unsigned long long)st.allowed_calls,
               (unsigned long long)st.skipped_calls, st.max_gap_ns / 1e6);
+}
+
+/* ---- BS_AUTO_CMD: run console commands in process ------------------------
+ * The game's own console submit path (v4.6.2 arm64): split the typed line on
+ * ' ' into a string vector, then hand it to the console command manager.
+ * ------------------------------------------------------------------------ */
+#define CONSOLE_EXEC_OFFSET  0x271fef4ull   /* CConsoleCmdManager execute */
+#define CONSOLE_SPLIT_OFFSET 0x1e1814ull    /* string split by delimiter */
+#define CONSOLE_MGR_OFFSET   0x3600738ull   /* manager singleton pointer */
+#define STRVEC_VTABLE_OFFSET 0x329a360ull   /* vtable of the string vector */
+
+static const uint8_t EXEC_PROLOGUE[24] = {
+    0xff, 0x43, 0x03, 0xd1, 0xfc, 0x6f, 0x07, 0xa9, 0xfa, 0x67, 0x08, 0xa9,
+    0xf8, 0x5f, 0x09, 0xa9, 0xf6, 0x57, 0x0a, 0xa9, 0xf4, 0x4f, 0x0b, 0xa9,
+};
+static const uint8_t SPLIT_PROLOGUE[24] = {
+    0xff, 0xc3, 0x01, 0xd1, 0xf8, 0x5f, 0x03, 0xa9, 0xf6, 0x57, 0x04, 0xa9,
+    0xf4, 0x4f, 0x05, 0xa9, 0xfd, 0x7b, 0x06, 0xa9, 0xfd, 0x83, 0x01, 0x91,
+};
+
+/* libc++ std::string (long form when the top bit of byte 0x17 is set) plus a
+ * 16-byte allocator, which is zero for the default heap. 0x28 bytes. */
+typedef union {
+    struct { const char *data; uint64_t size, cap; } l;
+    char s[24];
+    uint8_t raw[0x28];
+} game_string;
+typedef struct { const void *vtable; void *data; int32_t capacity, size; } game_strvec;
+typedef struct { uint8_t ok; uint8_t pad[7]; game_string msg; } console_result;
+
+typedef void (*split_fn)(const game_string *, game_strvec *, int);
+typedef console_result (*exec_fn)(void *manager, const game_strvec *);
+
+static struct {
+    const char *cmds;           /* NULL = off */
+    uint8_t *base;
+    uint64_t frames, min_frames, delay_ns, first_ns;
+    bool fired;
+} A;
+static volatile sig_atomic_t g_term_requested;
+
+static void on_sigterm(int sig) {
+    (void)sig;
+    g_term_requested = 1;
+}
+
+static const char *string_text(const game_string *s) {
+    return (s->raw[0x17] & 0x80) ? s->l.data : s->s;
+}
+
+/* The result and the token vector are leaked on purpose: one shot per run. */
+static void run_console_command(const char *line) {
+    void *manager = *(void **)(A.base + CONSOLE_MGR_OFFSET);
+    if (!manager) {
+        logf_("auto_cmd '%s' NOT run: console manager is not initialised", line);
+        return;
+    }
+    const size_t len = strlen(line);
+    game_string in = { 0 };
+    if (len <= 22) {
+        memcpy(in.s, line, len);
+        in.raw[0x17] = (uint8_t)len;
+    } else {
+        in.l.data = line;
+        in.l.size = len;
+        in.l.cap = (len + 1) | (1ull << 63);
+    }
+    game_strvec args = { A.base + STRVEC_VTABLE_OFFSET, NULL, 0, 0 };
+    ((split_fn)(void *)(A.base + CONSOLE_SPLIT_OFFSET))(&in, &args, ' ');
+    console_result r = ((exec_fn)(void *)(A.base + CONSOLE_EXEC_OFFSET))(manager, &args);
+    logf_("auto_cmd '%s' -> ok=%u msg=%s", line, r.ok, string_text(&r.msg));
+}
+
+/* Main thread, after a main-loop frame of the in-game idler. */
+static void auto_cmd_frame(void) {
+    if (A.fired) return;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!A.first_ns) A.first_ns = now;
+    if (++A.frames < A.min_frames || now - A.first_ns < A.delay_ns) return;
+    A.fired = true;             /* first: commands may render nested frames */
+
+    struct sigaction sa = { .sa_handler = on_sigterm };
+    sigaction(SIGTERM, &sa, NULL);
+    logf_("auto_cmd firing after %llu frames", (unsigned long long)A.frames);
+    log_stats("auto_cmd");
+
+    static char copy[512];
+    snprintf(copy, sizeof copy, "%s", A.cmds);
+    char *save = NULL;
+    for (char *c = strtok_r(copy, ";", &save); c; c = strtok_r(NULL, ";", &save)) {
+        while (*c == ' ') c++;
+        if (*c) run_console_command(c);
+    }
+}
+
+/* A deliberate stop: flush the final counters, skip the game's teardown. */
+static void maybe_terminate(void) {
+    if (__builtin_expect(!g_term_requested, 1)) return;
+    log_stats("exit");
+    _exit(0);
+}
+
+static void setup_auto_cmd(const bs_image_info *img) {
+    const char *cmds = getenv("BS_AUTO_CMD");
+    if (!cmds || !*cmds) return;
+    uint8_t *base = (uint8_t *)img->base;
+    const uintptr_t exec = (uintptr_t)base + CONSOLE_EXEC_OFFSET;
+    const uintptr_t split = (uintptr_t)base + CONSOLE_SPLIT_OFFSET;
+    if (exec < img->text_start || exec + sizeof EXEC_PROLOGUE > img->text_end ||
+        split < img->text_start || split + sizeof SPLIT_PROLOGUE > img->text_end ||
+        memcmp((const void *)exec, EXEC_PROLOGUE, sizeof EXEC_PROLOGUE) ||
+        memcmp((const void *)split, SPLIT_PROLOGUE, sizeof SPLIT_PROLOGUE)) {
+        logf_("BS_AUTO_CMD ignored: console functions differ from the RE notes");
+        return;
+    }
+    long frames = strtol(env_or("BS_AUTO_CMD_FRAMES", "120"), NULL, 10);
+    long delay = strtol(env_or("BS_AUTO_CMD_DELAY_MS", "5000"), NULL, 10);
+    A.min_frames = frames > 0 ? (uint64_t)frames : 1;
+    A.delay_ns = delay > 0 ? (uint64_t)delay * 1000000ull : 0;
+    A.base = base;
+    A.cmds = cmds;
+    logf_("auto_cmd armed: '%s'", cmds);
 }
 
 static bool blood_live(void) {
@@ -290,6 +424,7 @@ static bool gate_slow(void *idler, double slack_sec) {
     hook_slot *s = gate_slot;
     const bool active = G.mode == MODE_ACTIVE;
     g_gate_next_ticks = 0;
+    maybe_terminate();
     if (!((redraw_gate_fn)s->original)(idler, slack_sec)) {
         /* Right after a present the game says "no" for up to 1/fps. */
         if (active) cool_down(GATE_RETRY_NS);
@@ -342,28 +477,27 @@ typedef void (*render_fn)(void *idler, uint64_t run_sim);
 static void render_detour(void *idler, uint64_t run_sim) {
     hook_slot *s = render_slot;
     count(&s->total);
-    if (pthread_self() != g_main_thread) {
+    const bool on_main = pthread_self() == g_main_thread;
+    if (on_main) maybe_terminate();
+    if (!on_main) {
         count(&s->off_main);
-    } else if ((uint32_t)run_sim && G.blood_outer && blood_live()) {
+    } else if ((uint32_t)run_sim && G.outer_hz && G.blood_outer && blood_live()) {
         const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         const bool allow = G.blood_outer(G.blood_handle, now, g_gate_calls) != 0 ||
                            allow_after_veto();
         maybe_log_stats(now);
         if (!allow) {
             count(&s->skipped);
+            if (A.cmds) auto_cmd_frame();
             return;
         }
     }
     count(&s->passed);
     ((render_fn)s->original)(idler, run_sim);
+    if (A.cmds && on_main && (uint32_t)run_sim) auto_cmd_frame();
 }
 
 /* ---- configuration ------------------------------------------------------ */
-
-static const char *env_or(const char *name, const char *fallback) {
-    const char *v = getenv(name);
-    return v && *v ? v : fallback;
-}
 
 static bool env_flag(const char *name) { return strcmp(env_or(name, "0"), "1") == 0; }
 
@@ -550,6 +684,8 @@ static void setup(void) {
           (unsigned long)img.slide, mode, G.hz, G.outer_hz);
     if (G.mode == MODE_OFF) return;
 
+    setup_auto_cmd(&img);
+
     const char *offsets = getenv("BS_HOOK_OFFSET");
     if (offsets && *offsets) {
         if (!parse_offsets(offsets)) {
@@ -558,7 +694,7 @@ static void setup(void) {
         }
     } else {
         for (size_t i = 0; i < sizeof DEFAULT_HOOKS / sizeof *DEFAULT_HOOKS; i++)
-            if (DEFAULT_HOOKS[i].kind != KIND_RENDER || G.outer_hz)
+            if (DEFAULT_HOOKS[i].kind != KIND_RENDER || G.outer_hz || A.cmds)
                 G.slots[G.nslots++].spec = DEFAULT_HOOKS[i];
     }
     if (!G.nslots) {

@@ -1,0 +1,181 @@
+#!/bin/bash
+# Hands-free Stellaris benchmark: load a save with the game's own -quick=<save>
+# argument, run a console command in process (BS_AUTO_CMD), wait for the game's
+# "Performance run took" line, then stop the game. Steam must be running.
+# (-continuelastsave stops at the main menu on this install.)
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+usage: auto_bench.sh [--save TITLE] [--mode probe|active|turbo] [--hz N]
+                     [--outer-hz N] [--cmd CMD] [--profile OUT] [--timeout SEC]
+                     [--kill-existing]
+  --save PATH      save to load, relative to the user dir (.sav optional)
+  --mode M         probe (vanilla behaviour, default) | active | turbo
+  --hz N           mid-tick render rate (launcher default if omitted)
+  --outer-hz N     main-loop render rate, turbo only by default
+  --cmd CMD        console command(s), ';'-separated (default observe;one_year;
+                   without observe, event popups can pause the year)
+  --profile OUT    `sample` the game for 10 s, starting 10 s into the run
+  --timeout SEC    give up after this long (default 180)
+  --kill-existing  stop a running Stellaris instead of refusing to start
+EOF
+}
+
+save="save games/unitednationsofearth_-15512622/2200.04.03_TEST"
+mode=probe hz="" outer="" cmd="observe;one_year" profile="" limit=180 kill_existing=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --save|--mode|--hz|--outer-hz|--cmd|--profile|--timeout)
+            [ $# -ge 2 ] || { usage >&2; exit 2; }
+            case "$1" in
+                --save) save="${2%.sav}" ;;
+                --mode) mode="$2" ;;
+                --hz) hz="$2" ;;
+                --outer-hz) outer="$2" ;;
+                --cmd) cmd="$2" ;;
+                --profile) profile="$2" ;;
+                --timeout) limit="$2" ;;
+            esac
+            shift ;;
+        --kill-existing) kill_existing=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+done
+case "$mode" in probe|active|turbo) ;; *) echo "--mode must be probe, active or turbo" >&2; exit 2 ;; esac
+[[ "$limit" =~ ^[0-9]+$ ]] || { echo "--timeout must be seconds" >&2; exit 2; }
+[ -n "$cmd" ] || { echo "--cmd is empty" >&2; exit 2; }
+case "$save" in *" -"*) echo "--save must not contain ' -' (the game splits arguments there)" >&2; exit 2 ;; esac
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+user="${STELLARIS_USER_DIR:-$HOME/Documents/Paradox Interactive/Stellaris}"
+cont="$user/continue_game.json"
+game_log="$user/logs/game.log"
+blood_log="${BS_LOG_PATH:-/tmp/blood_stellaris.log}"
+[ -f "$user/$save.sav" ] || { echo "save not found: $user/$save.sav" >&2; exit 1; }
+pgrep -xq steam_osx || { echo "Steam is not running" >&2; exit 1; }
+
+lock="${TMPDIR:-/tmp}/bs_auto_bench.lock"
+mkdir "$lock" 2>/dev/null || { echo "another auto_bench is running (or remove $lock)" >&2; exit 1; }
+
+game_pid="" work=""
+
+stop_game() {
+    [ -n "$game_pid" ] && kill -0 "$game_pid" 2>/dev/null || return 0
+    kill -TERM "$game_pid" 2>/dev/null || true
+    for _ in $(seq 50); do
+        kill -0 "$game_pid" 2>/dev/null || return 0
+        sleep 0.1
+    done
+    echo "warning: game ignored SIGTERM, sending SIGKILL" >&2
+    kill -KILL "$game_pid" 2>/dev/null || true
+    wait "$game_pid" 2>/dev/null || true
+}
+
+cleanup() {
+    trap '' INT TERM HUP
+    stop_game
+    # Only after the game is gone: the run's autosaves rewrite continue_game.json.
+    if [ -n "$work" ]; then
+        if [ -f "$work/continue_game.json" ]; then
+            cp -p "$work/continue_game.json" "$cont" && rm -rf "$work" ||
+                echo "warning: restore failed, backup kept in $work" >&2
+        else
+            rm -f "$cont"
+            rm -rf "$work"
+        fi
+    fi
+    rmdir "$lock" 2>/dev/null || true
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+if pgrep -xq stellaris; then
+    [ "$kill_existing" = 1 ] || { echo "Stellaris is already running (use --kill-existing)" >&2; exit 1; }
+    pkill -TERM -x stellaris || true
+    for _ in $(seq 50); do pgrep -xq stellaris || break; sleep 0.1; done
+    pkill -KILL -x stellaris || true
+    sleep 2
+fi
+
+make -s -C "$root/shim" >&2
+
+work="$(mktemp -d "${TMPDIR:-/tmp}/bs_auto_bench.XXXXXX")"
+[ ! -f "$cont" ] || cp -p "$cont" "$work/continue_game.json"
+mkdir -p "$user/logs"
+: >"$game_log"
+[ -f "$blood_log" ] || : >"$blood_log"
+skip=$(wc -l <"$blood_log")
+
+args=("--$mode" --auto-cmd "$cmd")
+[ -z "$hz" ] || args+=(--hz "$hz")
+[ -z "$outer" ] || args+=(--outer-hz "$outer")
+echo "launching: ${args[*]} -- -quick=$save.sav"
+BS_LOG_PATH="$blood_log" "$root/scripts/launch_blood_stellaris.sh" "${args[@]}" \
+    -- "-quick=$save.sav" >"$work/game.out" 2>&1 &
+game_pid=$!
+caffeinate -dims -w "$game_pid" &    # a sleeping display would skew the run
+
+# Unfocused or covered windows are not comparable with hand-run benchmarks.
+activate_game() {
+    osascript -l JavaScript -e "ObjC.import('AppKit');
+        \$.NSRunningApplication.runningApplicationWithProcessIdentifier($game_pid).activateWithOptions(3)" \
+        >/dev/null 2>&1 || true
+}
+
+front_pid() {
+    osascript -l JavaScript -e "ObjC.import('AppKit');
+        \$.NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier" 2>/dev/null || true
+}
+
+new_log() { tail -n +"$((skip + 1))" "$blood_log" | grep -a "\[blood-stellaris $game_pid\]" || true; }
+die() {
+    echo "FAILED: $*" >&2
+    new_log | tail -n 8 >&2
+    grep -v '^\[blood-stellaris' "$work/game.out" | tail -n 8 >&2
+    tail -n 5 "$game_log" >&2
+    exit 1
+}
+
+start=$SECONDS fired="" front="" sample_pid="" result=""
+while :; do
+    result="$(grep -a -o 'Performance run took [0-9.]*s' "$game_log" 2>/dev/null | tail -n 1 || true)"
+    [ -z "$result" ] || break
+    kill -0 "$game_pid" 2>/dev/null || die "game exited early"
+    ((SECONDS - start < limit)) || die "timeout after ${limit}s"
+    if [ -z "$fired" ] && new_log | grep -q "auto_cmd '.*' ->"; then
+        fired=$SECONDS
+        activate_game
+        sleep 1
+        front="$(front_pid)"
+        [ "$front" = "$game_pid" ] && front=yes || front="NO (pid $front)"
+        echo "command fired after $((fired - start))s; game frontmost: $front"
+        new_log | grep "auto_cmd '" | grep -- '->' | sed 's/^.*] /  /'
+        ! new_log | grep -q -- "-> ok=0" || die "console command rejected"
+    fi
+    if [ -n "$fired" ] && [ -n "$profile" ] && [ -z "$sample_pid" ] && ((SECONDS - fired >= 10)); then
+        mkdir -p "$(dirname "$profile")"
+        sample "$game_pid" 10 -file "$profile" >"$work/sample.out" 2>&1 &
+        sample_pid=$!
+        echo "sampling for 10s -> $profile"
+    fi
+    sleep 1
+done
+[ -z "$sample_pid" ] || wait "$sample_pid" || echo "warning: sample failed" >&2
+stop_game
+
+echo
+echo "=== auto_bench summary ==="
+echo "save:    $save"
+echo "mode:    $mode  hz=${hz:-default}  outer_hz=${outer:-default}  cmd='$cmd'"
+new_log | grep -m1 'loaded: base' | sed 's/^.*loaded: base=[^ ]* slide=[^ ]* /flags:   /' || true
+echo "result:  $result"
+[ -z "$profile" ] || [ ! -s "$profile" ] || echo "profile: $profile"
+echo "--- counters when the command fired"
+new_log | grep -E 'stats\(auto_cmd\)' | sed 's/^.*] /  /' || true
+echo "--- counters at exit"
+new_log | grep -E 'stats\(exit\)' | sed 's/^.*] /  /' ||
+    { echo "  (no exit stats; last periodic:)"; new_log | grep 'stats(periodic)' | tail -n 5; }
