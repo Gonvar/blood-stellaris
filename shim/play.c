@@ -1,0 +1,405 @@
+/* Phase 2C: see play.h. Offsets are from the image base (RE: UpdateTurnTick
+ * +0x970ed0, InGameIdler::Render +0x973748, SDL Cocoa GL +0x26c5760). */
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "fps_meter.h"
+#include "perf.h"
+#include "play.h"
+
+/* CInGameIdler fields. */
+#define IDLER_GFX 0xd8              /* graphics object pointer */
+#define IDLER_MULTIPLAYER 0x170     /* what +0x7acaf0 returns */
+#define IDLER_SPEED 0x580           /* int, 4 = fastest (delay 0) */
+#define IDLER_PAUSED 0x584
+/* Graphics object fields. */
+#define GFX_LAST_PRESENT 0xd0       /* double seconds, read by the fps cap */
+#define GFX_CAN_PRESENT 0x90        /* byte tested before the swap */
+#define TICKS_PER_TURN_OFFSET 0x35b5cfcull
+#define SPEED_FASTEST 4
+#define EVENT_POLL_MS 16u
+#define MAX_SAMPLE_S 10u
+
+typedef struct { uint64_t offset; size_t len; uint64_t hash; } site;
+
+/* FNV-1a of the game bytes, so no game code has to be stored here. */
+static const site PRESENT_SITES[] = {
+    { 0x973c2c, 0x30, 0x06c1c6594519b65cull },     /* Render's call of present */
+    { 0x2531e94, 0x140, 0xd1868822993a9d54ull },   /* present itself */
+};
+static const site WARP_SITES[] = {
+    { 0x970ed0, 0x100, 0xf070ce07ef98fe7full },    /* UpdateTurnTick entry */
+    { 0x971054, 0x30, 0xf04aac80aaaeae93ull },     /* reads ticks_per_turn */
+    { 0x9701a0, 0x14, 0x34132aeb78207c6cull },     /* its call site */
+    { 0x7acaf0, 0x8, 0xd27736fb2bc3275full },      /* multiplayer getter */
+    { 0x9737f4, 0x10, 0x9d5863ab06f371f4ull },     /* fps cap reads gfx+0xd0 */
+};
+static const site EVENT_SITES[] = { { 0x971140, 0x1c, 0xfd6dd55c911fff3full } };
+static const site VSYNC_SITES[] = { { 0x26c5760, 0x80, 0x15f95e71dfb019a7ull } };
+#define COUNT_OF(a) (sizeof (a) / sizeof *(a))
+
+static struct {
+    /* configuration */
+    uint32_t target_fps, min_n, max_n;
+    bool coalesce, no_vsync, fps_on, force_present;
+    /* installation */
+    const bs_image_info *img;
+    bs_play_log_fn log;
+    void (*frame_cb)(void);
+    unsigned requested, installed;
+    bool meter_live, events_live, vsync_live;
+    /* governor */
+    bs_warp_api api;
+    uint64_t handle;
+    int32_t *ticks_per_turn;
+    uint64_t cnt_hz, budget;        /* cntvct per second and per frame */
+    uint32_t current_n;
+    bool gov_live, foreign_seen;
+    uint64_t prev_now, prev_ticks, prev_tick_time, prev_nested, prev_outer;
+    uint64_t nested_render, outer_render, render_ema;
+    uint64_t presents, last_present, forced;
+    /* event coalescing and vsync */
+    uint64_t last_poll, polls, polls_skipped;
+} V;
+
+static bs_fps g_fps;
+
+static inline uint64_t cntvct(void) { return __builtin_arm_rsr64("cntvct_el0"); }
+
+__attribute__((format(printf, 1, 2)))
+static void say(const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (V.log) V.log(buf);
+}
+
+static long env_long(const char *name, long fallback) {
+    const char *v = getenv(name);
+    return v && *v ? strtol(v, NULL, 10) : fallback;
+}
+
+void bs_play_config(void) {
+    const long fps = env_long("BS_TARGET_FPS", 0);
+    V.target_fps = fps <= 0 ? 0 : fps > 60 ? 60 : (uint32_t)fps;
+    const long min_n = env_long("BS_WARP_MIN_N", 1);
+    V.min_n = min_n < 1 ? 1 : min_n > 100 ? 100 : (uint32_t)min_n;
+    const long max_n = env_long("BS_WARP_MAX_N", V.target_fps >= 30 ? 16 : 100);
+    V.max_n = max_n < (long)V.min_n ? V.min_n : max_n > 300 ? 300 : (uint32_t)max_n;
+    V.coalesce = env_long("BS_COALESCE_EVENTS", V.target_fps > 0) == 1;
+    V.no_vsync = env_long("BS_NO_VSYNC", 0) == 1;
+    V.fps_on = env_long("BS_FPS", 1) != 0;
+    V.force_present = env_long("BS_FORCE_PRESENT", 1) != 0;
+}
+
+uint32_t bs_play_target_fps(void) { return V.target_fps; }
+bool bs_play_wants_render(void) { return V.target_fps > 0; }
+
+/* ---- governor ------------------------------------------------------------ */
+
+bool bs_gov_start(const bs_warp_api *api, uint32_t target_fps, uint32_t min_n,
+                  uint32_t max_n, int32_t *ticks_per_turn, uint64_t cnt_hz) {
+    V.api = *api;
+    V.handle = api->init(target_fps, min_n, max_n);
+    if (!V.handle) return false;
+    V.ticks_per_turn = ticks_per_turn;
+    V.cnt_hz = cnt_hz;
+    V.budget = cnt_hz / (target_fps ? target_fps : 1);
+    V.current_n = 1;
+    V.prev_now = V.render_ema = V.nested_render = V.outer_render = 0;
+    V.gov_live = true;
+    return true;
+}
+
+static uint64_t to_ns(uint64_t ticks) {
+    return (uint64_t)((double)ticks * (1e9 / (double)V.cnt_hz));
+}
+
+/*
+ * tick_ns: mean cost of one sim tick since the last call, without the renders
+ * the mid-tick pump nests in it (they stop once ticks_per_turn >= 2).
+ * frame_ns: everything else since the last call, counting exactly one render.
+ */
+void bs_gov_before_turn(const uint8_t *idler, uint64_t now) {
+    if (!V.gov_live) return;
+    int32_t speed;
+    memcpy(&speed, idler + IDLER_SPEED, sizeof speed);
+    const bool paused = idler[IDLER_PAUSED] != 0, multi = idler[IDLER_MULTIPLAYER] != 0;
+    const uint64_t ticks = atomic_load_explicit(&bs_sim_tick, memory_order_relaxed);
+    const uint64_t tick_time = atomic_load_explicit(&bs_tick_time, memory_order_relaxed);
+
+    const uint64_t prev = V.prev_now;
+    const uint64_t interval = now - prev, n_ticks = ticks - V.prev_ticks;
+    const uint64_t in_ticks = tick_time - V.prev_tick_time;
+    const uint64_t nested = V.nested_render - V.prev_nested;
+    const uint64_t outer = V.outer_render - V.prev_outer;
+    V.prev_now = now;
+    V.prev_ticks = ticks;
+    V.prev_tick_time = tick_time;
+    V.prev_nested = V.nested_render;
+    V.prev_outer = V.outer_render;
+
+    uint32_t n;
+    if (speed != SPEED_FASTEST || paused || multi) {
+        n = V.api.update(V.handle, 0, 0, speed == SPEED_FASTEST, paused, !multi);
+    } else if (!prev || !n_ticks || interval > MAX_SAMPLE_S * V.cnt_hz) {
+        return;                     /* nothing measured: keep the batch */
+    } else {
+        const uint64_t pure = in_ticks > nested ? in_ticks - nested : 0;
+        const uint64_t rest = interval > in_ticks + outer ? interval - in_ticks - outer : 0;
+        n = V.api.update(V.handle, to_ns(pure / n_ticks), to_ns(rest + V.render_ema),
+                         1, 0, 1);
+    }
+    if (!n || (V.api.trap_code && V.api.trap_code() != 0)) {
+        say("warp: Blood trapped, restoring ticks_per_turn 1");
+        V.gov_live = false;
+        V.current_n = 1;
+        *V.ticks_per_turn = 1;
+        return;
+    }
+    if (*V.ticks_per_turn != (int32_t)V.current_n && !V.foreign_seen) {
+        V.foreign_seen = true;
+        say("warp: ticks_per_turn was %d (console?), the governor overrides it",
+            *V.ticks_per_turn);
+    }
+    V.current_n = n;
+    *V.ticks_per_turn = (int32_t)n;
+}
+
+typedef uint64_t (*turn_fn)(void *idler, float dt);
+static turn_fn turn_orig;
+
+static uint64_t turn_detour(void *idler, float dt) {
+    if (pthread_main_np()) bs_gov_before_turn(idler, cntvct());
+    return turn_orig(idler, dt);
+}
+
+/* ---- rendering ----------------------------------------------------------- */
+
+void bs_play_render(bs_render_fn orig, void *idler, uint64_t run_sim) {
+    if (!V.gov_live) {
+        orig(idler, run_sim);
+        return;
+    }
+    const uint64_t t0 = cntvct();
+    /* A batch iteration is most of a frame: without this, the game's own fps cap
+     * can reject it by a hair and show only every second batch. */
+    if (V.force_present && (uint32_t)run_sim && V.current_n >= 2 &&
+        t0 - V.last_present >= V.budget / 2) {
+        uint8_t *gfx;
+        memcpy(&gfx, (const uint8_t *)idler + IDLER_GFX, sizeof gfx);
+        if (gfx) {
+            const double long_ago = 0.0;
+            memcpy(gfx + GFX_LAST_PRESENT, &long_ago, sizeof long_ago);
+            V.forced++;
+        }
+    }
+    const uint64_t before = V.presents;
+    orig(idler, run_sim);
+    const uint64_t cost = cntvct() - t0;
+    if (atomic_load_explicit(&bs_tick_depth, memory_order_relaxed) > 0) {
+        V.nested_render += cost;
+    } else {
+        V.outer_render += cost;
+        if (V.presents != before)
+            V.render_ema = V.render_ema ? (V.render_ema * 7 + cost) / 8 : cost;
+    }
+}
+
+typedef void (*present_fn)(void *gfx);
+static present_fn present_orig;
+
+static void present_detour(void *gfx) {
+    const bool swaps = ((const uint8_t *)gfx)[GFX_CAN_PRESENT] != 0;
+    present_orig(gfx);
+    if (!pthread_main_np()) return;
+    if (swaps) {
+        const uint64_t now = cntvct();
+        V.presents++;
+        V.last_present = now;
+        bs_fps_frame(&g_fps, now);
+    }
+    if (V.frame_cb) V.frame_cb();
+}
+
+/* ---- OS events and vsync ------------------------------------------------- */
+
+typedef uint64_t (*poll_fn)(void *app, void *idler);
+static poll_fn poll_orig;
+
+/* Only the call between batched ticks; its result is unused there. */
+static uint64_t poll_detour(void *app, void *idler) {
+    const uint64_t now = cntvct();
+    if (now - V.last_poll < V.cnt_hz * EVENT_POLL_MS / 1000u) {
+        V.polls_skipped++;
+        return 0;
+    }
+    V.last_poll = now;
+    V.polls++;
+    return poll_orig(app, idler);
+}
+
+typedef int (*swap_interval_fn)(void *device, int interval);
+static swap_interval_fn swap_interval_orig;
+
+/* Cocoa_GL_SetSwapInterval: SDL waits on a CVDisplayLink when non-zero. */
+static int swap_interval_detour(void *device, int interval) {
+    say("vsync: game asked for swap interval %d, forcing 0", interval);
+    return swap_interval_orig(device, 0);
+}
+
+/* ---- installation -------------------------------------------------------- */
+
+static bool verified(const site *sites, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        const uintptr_t a = (uintptr_t)V.img->base + sites[i].offset;
+        if (a < V.img->text_start || a + sites[i].len > V.img->text_end) return false;
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (size_t k = 0; k < sites[i].len; k++)
+            h = (h ^ ((const uint8_t *)a)[k]) * 0x100000001b3ull;
+        if (h != sites[i].hash) return false;
+    }
+    return true;
+}
+
+static bool done(const char *name, uint64_t offset, bs_hook_status rc) {
+    if (rc != BS_HOOK_OK) {
+        say("play %s@0x%llx NOT installed: %s", name, (unsigned long long)offset,
+            bs_hook_strerror(rc));
+        return false;
+    }
+    V.installed++;
+    say("play %s@0x%llx verified and installed", name, (unsigned long long)offset);
+    return true;
+}
+
+static bool call_patch(const char *name, uint64_t offset, const site *sites,
+                       size_t n, void *replacement, void *orig) {
+    static bs_hook hooks[3];
+    static unsigned used;
+    V.requested++;
+    if (used == COUNT_OF(hooks) || !verified(sites, n)) {
+        say("play %s@0x%llx refused: game bytes differ from the verified build",
+            name, (unsigned long long)offset);
+        return false;
+    }
+    void *at = (void *)((uintptr_t)V.img->base + offset);
+    return done(name, offset,
+                bs_hook_install_call(&hooks[used++], at, replacement, orig));
+}
+
+static bool load_warp(void *blood, bs_warp_api *api) {
+    *(void **)&api->init = dlsym(blood, "bs_warp_init");
+    *(void **)&api->update = dlsym(blood, "bs_warp_update");
+    *(void **)&api->stats = dlsym(blood, "bs_warp_get_stats");
+    *(void **)&api->free = dlsym(blood, "bs_warp_free");
+    *(void **)&api->trap_code = dlsym(blood, "blood_last_trap_code");
+    return api->init && api->update && api->stats && api->free;
+}
+
+static void setup_governor(void *blood) {
+    bs_warp_api api = { 0 };
+    V.requested++;              /* counts as the governor's hook */
+    const char *why = NULL;
+    if (!blood || !load_warp(blood, &api)) why = "no bs_warp_* in the Blood library";
+    else if (!bs_perf_has_tick()) why = "needs the sim_tick hook";
+    else if (!V.meter_live) why = "needs the present hook";
+    else if (!verified(WARP_SITES, COUNT_OF(WARP_SITES)))
+        why = "game bytes differ from the verified build";
+    int32_t *ticks = NULL;
+    if (!why) {
+        ticks = (int32_t *)((uintptr_t)V.img->base + TICKS_PER_TURN_OFFSET);
+        if (*ticks < 1 || *ticks > 100000) why = "ticks_per_turn looks wrong";
+    }
+    if (!why && !bs_gov_start(&api, V.target_fps, V.min_n, V.max_n, ticks,
+                              __builtin_arm_rsr64("cntfrq_el0")))
+        why = "bs_warp_init failed";
+    V.requested--;
+    if (why) {
+        V.requested++;
+        say("play warp governor refused: %s", why);
+        return;
+    }
+    if (call_patch("warp_turn", 0x9701a8, WARP_SITES, COUNT_OF(WARP_SITES),
+                   (void *)turn_detour, &turn_orig))
+        say("warp: target_fps=%u min_n=%u max_n=%u force_present=%d", V.target_fps,
+            V.min_n, V.max_n, V.force_present);
+    else
+        V.gov_live = false;
+}
+
+void bs_play_setup(const bs_image_info *img, void *blood, bool builtin_hooks,
+                   bs_play_log_fn log, void (*frame_cb)(void)) {
+    V.img = img;
+    V.log = log;
+    V.frame_cb = frame_cb;
+    V.cnt_hz = __builtin_arm_rsr64("cntfrq_el0");
+    bs_fps_init(&g_fps, V.cnt_hz);
+
+    if (V.fps_on && (builtin_hooks || V.target_fps))
+        V.meter_live = call_patch("fps_present", 0x973c58, PRESENT_SITES,
+                                  COUNT_OF(PRESENT_SITES), (void *)present_detour,
+                                  &present_orig);
+    if (V.target_fps) setup_governor(blood);
+    if (V.coalesce)
+        V.events_live = call_patch("event_coalesce", 0x971154, EVENT_SITES,
+                                   COUNT_OF(EVENT_SITES), (void *)poll_detour,
+                                   &poll_orig);
+    if (V.no_vsync) {
+        static bs_hook hook;
+        V.requested++;
+        if (!verified(VSYNC_SITES, COUNT_OF(VSYNC_SITES)))
+            say("play no_vsync@0x26c5760 refused: game bytes differ from the verified build");
+        else
+            V.vsync_live = done("no_vsync", 0x26c5760,
+                bs_hook_install_entry(&hook, (void *)((uintptr_t)img->base + 0x26c5760),
+                                      (void *)swap_interval_detour,
+                                      (void **)&swap_interval_orig, img->text_end));
+    }
+}
+
+void bs_play_counts(unsigned *requested, unsigned *installed) {
+    *requested = V.requested;
+    *installed = V.installed;
+}
+
+void bs_play_reset_fps(void) {
+    if (V.meter_live) bs_fps_reset(&g_fps);
+}
+
+void bs_play_log_stats(const char *why) {
+    bs_fps_summary s;
+    if (V.meter_live) {
+        char buf[384];
+        if (bs_fps_summarize(&g_fps, &s)) {
+            bs_fps_format(&s, why, buf, sizeof buf);
+            say("%s", buf);
+        } else {
+            say("fps(%s) frames=0", why);
+        }
+    }
+    bs_warp_stats w = { 0 };
+    if (V.handle && pthread_main_np() && V.api.stats(V.handle, &w))
+        say("warp(%s) updates=%llu warp=%llu idle=%llu n=%llu mean_n=%.2f "
+            "ema_tick_ms=%.3f ema_frame_ms=%.3f forced_presents=%llu", why,
+            (unsigned long long)w.updates, (unsigned long long)w.warp_updates,
+            (unsigned long long)w.idle_updates, (unsigned long long)w.current_n,
+            w.warp_updates ? (double)w.sum_n / (double)w.warp_updates : 0.0,
+            w.ema_tick_ns / 1e6, w.ema_frame_ns / 1e6, (unsigned long long)V.forced);
+    if (V.events_live)
+        say("stats(%s) events polled=%llu coalesced=%llu", why,
+            (unsigned long long)V.polls, (unsigned long long)V.polls_skipped);
+}
+
+void bs_play_shutdown(void) {
+    V.gov_live = false;
+    if (V.handle) V.api.free(V.handle);
+    V.handle = 0;
+}

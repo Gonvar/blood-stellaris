@@ -1,0 +1,65 @@
+/*
+ * Phase 2C: rendered-FPS meter, 60 FPS warp governor, event-poll coalescing and
+ * the vsync override. Offsets are for Stellaris v4.6.2 arm64; every patch
+ * verifies the game bytes first. Everything here is main-thread only.
+ *
+ * Env:
+ *   BS_FPS              0 = no FPS meter (default: on with the built-in hooks)
+ *   BS_TARGET_FPS       1-60, unset/0 = off: Blood writes ticks_per_turn
+ *   BS_WARP_MIN_N/MAX_N batch limits (default 1 and 16; max 100 below 30 FPS)
+ *   BS_FORCE_PRESENT    0 = leave the game's fps cap alone while batching
+ *   BS_COALESCE_EVENTS  poll OS events at most every 16 ms between batched ticks
+ *                       (default: 1 with BS_TARGET_FPS)
+ *   BS_NO_VSYNC         1 = force the GL swap interval to 0
+ */
+#ifndef BS_PLAY_H
+#define BS_PLAY_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "arm64_hook.h"
+
+typedef void (*bs_play_log_fn)(const char *line);
+typedef void (*bs_render_fn)(void *idler, uint64_t run_sim);
+
+/* Read the environment. Call before bs_play_setup and bs_play_wants_render. */
+void bs_play_config(void);
+uint32_t bs_play_target_fps(void);
+/* The governor needs the in-game Render hook. */
+bool bs_play_wants_render(void);
+/* `blood` is the dlopen handle (NULL = no governor); `builtin_hooks` = no
+ * BS_HOOK_OFFSET override. `frame_cb` runs after every swapped frame. */
+void bs_play_setup(const bs_image_info *img, void *blood, bool builtin_hooks,
+                   bs_play_log_fn log, void (*frame_cb)(void));
+void bs_play_counts(unsigned *requested, unsigned *installed);
+/* Wraps every in-game Render call. */
+void bs_play_render(bs_render_fn orig, void *idler, uint64_t run_sim);
+void bs_play_reset_fps(void);
+void bs_play_log_stats(const char *why);
+void bs_play_shutdown(void);
+
+/* ---- governor core, exposed for the unit tests --------------------------- */
+
+typedef struct {
+    uint64_t updates, warp_updates, idle_updates, current_n, ema_tick_ns,
+        ema_frame_ns, sum_n;
+} bs_warp_stats;
+
+typedef struct {
+    uint64_t (*init)(uint32_t target_fps, uint32_t min_n, uint32_t max_n);
+    uint32_t (*update)(uint64_t h, uint64_t tick_ns, uint64_t frame_ns,
+                       uint32_t is_max_speed, uint32_t is_paused,
+                       uint32_t is_singleplayer);
+    uint32_t (*stats)(uint64_t h, bs_warp_stats *out);
+    uint32_t (*free)(uint64_t h);
+    int32_t (*trap_code)(void);     /* may be NULL */
+} bs_warp_api;
+
+/* Start the governor writing `ticks_per_turn`. */
+bool bs_gov_start(const bs_warp_api *api, uint32_t target_fps, uint32_t min_n,
+                  uint32_t max_n, int32_t *ticks_per_turn, uint64_t cnt_hz);
+/* Called before every UpdateTurnTick; `now` in cntvct units. */
+void bs_gov_before_turn(const uint8_t *idler, uint64_t now);
+
+#endif

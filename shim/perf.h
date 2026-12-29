@@ -25,6 +25,8 @@ typedef void (*bs_perf_log_fn)(const char *line);
 void bs_perf_setup(const bs_image_info *img, bs_perf_log_fn log);
 void bs_perf_counts(unsigned *requested, unsigned *installed);
 void bs_perf_log_stats(const char *why);
+/* True once the sim tick hook is in (also installed for BS_TARGET_FPS). */
+bool bs_perf_has_tick(void);
 
 /* ---- kernels and hook bodies (non-static for the unit tests) ------------ */
 
@@ -48,6 +50,7 @@ typedef uint64_t (*bs_tick_fn)(void *state, void *cmd);
 extern bs_tick_fn bs_tick_orig;
 extern _Atomic uint64_t bs_sim_tick;        /* number of ticks started */
 extern _Atomic int bs_tick_depth;           /* > 0 while a tick runs */
+extern _Atomic uint64_t bs_tick_time;       /* cntvct spent in outermost ticks */
 uint64_t bs_tick(void *state, void *cmd);
 
 typedef uint64_t (*bs_opinion_fn)(void *self, void *other, void *breakdown);

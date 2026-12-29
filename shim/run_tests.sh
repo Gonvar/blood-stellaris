@@ -10,6 +10,7 @@ fail() { echo "FAIL: $*"; cat "$LOG"; exit 1; }
 
 ./test_hook
 ./test_perf
+./test_play
 
 read -r HOT ADRP SITE GATE RENDER <<<"$(./test_target --offsets)"
 OFFSETS="$HOT:entry,$ADRP,$SITE"
@@ -67,6 +68,12 @@ BS_DRY_RUN=1 BS_WORKER_OPT=1 BS_FAST_MATH=1 BS_PREFETCH=1 BS_OPINION_CACHE=1 \
 grep -q 'perf: 0/' "$LOG" || fail "perf: something was patched"
 ! grep -q 'verified and installed' "$LOG" || fail "perf: patched a foreign binary"
 OFFSETS="$all"
+
+# Phase 2C patches refuse a foreign binary too.
+rc=0
+BS_DRY_RUN=1 BS_TARGET_FPS=60 BS_NO_VSYNC=1 run probe "$STUB" >/dev/null || rc=$?
+[ "$rc" = 3 ] || fail "play: dry run must report refused patches (rc=$rc)"
+grep -q '0/4 play patches' "$LOG" || fail "play: something was patched"
 
 # Dry run: patches, then exits before main() prints anything.
 out="$(BS_DRY_RUN=1 run probe "$STUB")" || fail "dry run status"

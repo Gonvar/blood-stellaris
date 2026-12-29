@@ -124,11 +124,14 @@ static uint64_t worker_init_hook(uint64_t arg) {
 bs_tick_fn bs_tick_orig;
 _Atomic uint64_t bs_sim_tick;
 _Atomic int bs_tick_depth;
+_Atomic uint64_t bs_tick_time;
 
 uint64_t bs_tick(void *state, void *cmd) {
     atomic_fetch_add_explicit(&bs_sim_tick, 1, memory_order_acq_rel);
-    atomic_fetch_add_explicit(&bs_tick_depth, 1, memory_order_acq_rel);
+    const uint64_t t0 = cntvct();
+    const int outer = atomic_fetch_add_explicit(&bs_tick_depth, 1, memory_order_acq_rel);
     const uint64_t r = bs_tick_orig(state, cmd);
+    if (!outer) atomic_fetch_add_explicit(&bs_tick_time, cntvct() - t0, memory_order_relaxed);
     atomic_fetch_sub_explicit(&bs_tick_depth, 1, memory_order_acq_rel);
     return r;
 }
@@ -286,7 +289,9 @@ void bs_perf_setup(const bs_image_info *img, bs_perf_log_fn log) {
     const bool worker = on("BS_WORKER_OPT", false), math = on("BS_FAST_MATH", false);
     const bool prefetch = on("BS_PREFETCH", false), opinion = on("BS_OPINION_CACHE", false);
 
-    if (worker || opinion)
+    const char *fps = getenv("BS_TARGET_FPS");
+    const bool warp = fps && strtol(fps, NULL, 10) > 0;
+    if (worker || opinion || warp)
         P.tick = entry_patch("sim_tick", 0x7c6a5c, 0x40, 0x7dc67c38fc3004b6ull,
                              (void *)bs_tick, (void **)&bs_tick_orig);
 
@@ -345,6 +350,8 @@ void bs_perf_setup(const bs_image_info *img, bs_perf_log_fn log) {
     if (P.requested)
         say("perf: %u/%u patches installed", P.installed, P.requested);
 }
+
+bool bs_perf_has_tick(void) { return P.tick; }
 
 void bs_perf_counts(unsigned *requested, unsigned *installed) {
     *requested = P.requested;

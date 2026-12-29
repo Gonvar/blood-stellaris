@@ -19,6 +19,8 @@
  *                    adds the Render hook. SIGTERM then logs stats and _exits
  *   BS_AUTO_CMD_FRAMES    in-game frames before firing (default 120)
  *   BS_AUTO_CMD_DELAY_MS  and at least this long after the first (default 5000)
+ *   BS_FPS, BS_TARGET_FPS, BS_COALESCE_EVENTS, BS_NO_VSYNC, ...
+ *                    FPS meter and 60 FPS governor, see play.h
  *   BS_WORKER_OPT, BS_FAST_MATH, BS_PREFETCH, BS_OPINION_CACHE
  *                    opt-in performance patches, see perf.h
  */
@@ -38,6 +40,7 @@
 
 #include "arm64_hook.h"
 #include "perf.h"
+#include "play.h"
 
 /* ------------------------------------------------------------------------
  * HOOK TABLE - offsets from docs/re_hotspots.md. BS_HOOK_OFFSET replaces it.
@@ -142,6 +145,7 @@ static struct {
     _Atomic bool stopping;
     uint64_t next_stats_ns;
     uint64_t blood_handle;
+    void *blood_lib;
     bs_shutdown_fn blood_shutdown;
     bs_should_fn blood_should;
     bs_stats_fn blood_stats;
@@ -202,6 +206,7 @@ static void perf_log(const char *line) { logf_("%s", line); }
 static void log_stats(const char *why) {
     static const char *const modes[] = { "off", "probe", "active" };
     bs_perf_log_stats(why);
+    bs_play_log_stats(why);
     for (unsigned i = 0; i < G.nslots; i++) {
         hook_slot *s = &G.slots[i];
         if (!s->hook.installed) continue;
@@ -272,6 +277,14 @@ static volatile sig_atomic_t g_term_requested;
 static void on_sigterm(int sig) {
     (void)sig;
     g_term_requested = 1;
+    /* No frame may come (main menu, hang): don't swallow the signal for good. */
+    signal(SIGALRM, SIG_DFL);
+    alarm(4);
+}
+
+static void handle_sigterm(void) {
+    struct sigaction sa = { .sa_handler = on_sigterm };
+    sigaction(SIGTERM, &sa, NULL);
 }
 
 static const char *string_text(const game_string *s) {
@@ -309,8 +322,7 @@ static void auto_cmd_frame(void) {
     if (++A.frames < A.min_frames || now - A.first_ns < A.delay_ns) return;
     A.fired = true;             /* first: commands may render nested frames */
 
-    struct sigaction sa = { .sa_handler = on_sigterm };
-    sigaction(SIGTERM, &sa, NULL);
+    handle_sigterm();
     logf_("auto_cmd firing after %llu frames", (unsigned long long)A.frames);
     log_stats("auto_cmd");
 
@@ -321,6 +333,8 @@ static void auto_cmd_frame(void) {
         while (*c == ' ') c++;
         if (*c) run_console_command(c);
     }
+    bs_play_reset_fps();        /* loading and script frames are not the benchmark */
+    logf_("auto_cmd done");
 }
 
 /* A deliberate stop: flush the final counters, skip the game's teardown. */
@@ -384,6 +398,18 @@ static void maybe_log_stats(uint64_t now) {
     if (now < G.next_stats_ns) return;
     G.next_stats_ns = now + STATS_PERIOD_NS;
     log_stats("periodic");
+}
+
+/* After every swapped in-game frame: periodic stats, and SIGTERM still yields a
+ * summary when no BS_AUTO_CMD armed it. */
+static void frame_tick(void) {
+    static bool armed;
+    if (!armed) {
+        armed = true;
+        handle_sigterm();
+    }
+    maybe_terminate();
+    maybe_log_stats(clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
 }
 
 /* Called from thunk.S. next == NULL means "skip and return retval". */
@@ -499,7 +525,8 @@ static void render_detour(void *idler, uint64_t run_sim) {
         }
     }
     count(&s->passed);
-    ((render_fn)s->original)(idler, run_sim);
+    if (on_main) bs_play_render((render_fn)s->original, idler, run_sim);
+    else ((render_fn)s->original)(idler, run_sim);
     if (A.cmds && on_main && (uint32_t)run_sim) auto_cmd_frame();
 }
 
@@ -547,6 +574,7 @@ static void load_blood(void) {
     }
 
     void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    G.blood_lib = lib;
     if (!lib) {
         logf_("Blood library not loaded (%s): every call passes through", dlerror());
         return;
@@ -575,6 +603,7 @@ static void load_blood(void) {
     thread_enter_fn enter = (thread_enter_fn)dlsym(lib, "blood_thread_enter");
     if (enter && enter() != 0) {
         logf_("blood_thread_enter failed: every call passes through");
+        G.blood_lib = NULL;
         return;
     }
     if (enter) G.blood_leave = (thread_leave_fn)dlsym(lib, "blood_thread_leave");
@@ -691,6 +720,7 @@ static void setup(void) {
     if (G.mode == MODE_OFF) return;
 
     setup_auto_cmd(&img);
+    bs_play_config();
 
     /* The patches keep a pointer to the image info. */
     static bs_image_info perf_img;
@@ -708,15 +738,20 @@ static void setup(void) {
         }
     } else {
         for (size_t i = 0; i < sizeof DEFAULT_HOOKS / sizeof *DEFAULT_HOOKS; i++)
-            if (DEFAULT_HOOKS[i].kind != KIND_RENDER || G.outer_hz || A.cmds)
+            if (DEFAULT_HOOKS[i].kind != KIND_RENDER || G.outer_hz || A.cmds ||
+                bs_play_wants_render())
                 G.slots[G.nslots++].spec = DEFAULT_HOOKS[i];
     }
+    const bool builtin = !(offsets && *offsets);
     if (!G.nslots) {
         logf_("no hook offsets configured (set BS_HOOK_OFFSET): nothing patched");
         return;
     }
 
     load_blood();
+    bs_play_setup(&perf_img, G.blood_lib, builtin, perf_log, frame_tick);
+    bs_play_counts(&requested, &installed);
+    G.armed |= installed > 0;
     for (unsigned i = 0; i < G.nslots; i++) G.armed |= install_hook(i, &img);
     G.next_stats_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + STATS_PERIOD_NS;
 }
@@ -729,9 +764,13 @@ static void shim_init(void) {
         unsigned ok = 0, requested, installed;
         for (unsigned i = 0; i < G.nslots; i++) ok += G.slots[i].hook.installed;
         bs_perf_counts(&requested, &installed);
-        logf_("dry run: %u/%u hooks installed, %u/%u perf patches; exiting before main()",
-              ok, G.nslots, installed, requested);
-        _exit(G.nslots && ok == G.nslots && installed == requested ? 0 : 3);
+        unsigned play_requested, play_installed;
+        bs_play_counts(&play_requested, &play_installed);
+        logf_("dry run: %u/%u hooks installed, %u/%u perf patches, %u/%u play patches; "
+              "exiting before main()", ok, G.nslots, installed, requested,
+              play_installed, play_requested);
+        _exit(G.nslots && ok == G.nslots && installed == requested &&
+              play_installed == play_requested ? 0 : 3);
     }
 }
 
@@ -740,6 +779,7 @@ static void shim_fini(void) {
     if (!G.armed) return;
     log_stats("exit");
     atomic_store(&G.stopping, true);
+    if (pthread_main_np()) bs_play_shutdown();
     /* Hooks stay in place: other threads may still be running game code. */
     if (G.blood_shutdown && G.blood_handle && pthread_main_np()) {
         G.blood_shutdown(G.blood_handle);
