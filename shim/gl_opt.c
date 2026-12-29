@@ -2,6 +2,7 @@
  * Phase 3: see gl_opt.h and docs/re_60fps_render.md. Offsets are from the image
  * base of Stellaris v4.6.2 arm64.
  */
+#include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
@@ -59,13 +60,13 @@ typedef struct {
 static struct {
     bs_gl_log_fn log;
     const uint8_t *base;
-    bool orphan, orphan_all, ring, cursor, lod;
+    bool orphan, orphan_all, ring, cursor, lod, single, mt, mt_done;
     bool vbup_live, lod_live;
     unsigned requested, installed;
 } S;
 
 static struct {
-    _Atomic uint64_t orphan, trail, particle, other, ring, trail_cap, particle_cap;
+    _Atomic uint64_t orphan, trail, particle, other, ring, trail_cap, particle_cap, single;
 } C;
 static vb_ring g_rings[2];          /* trail, particle */
 
@@ -131,6 +132,7 @@ static void first_sight(_Atomic uint64_t *slot, const char *which, const bs_vb *
 /* The original uploads all chunks contiguously from offset 0 and the draws
  * start at vertex 0, so the old contents are never needed. */
 void bs_gl_vbup(void *dev, bs_vb *vb, const void **datas, const int32_t *counts, int n) {
+    int chunks = n;             /* what the original still has to upload */
     if (vb && vb->name && counts && n > 0 && vb->stride > 0 && vb->capacity > 0) {
         const bool trail = vb == global_at(TRAIL_VB_OFFSET);
         const bool particle = !trail && vb == global_at(PARTICLE_VB_OFFSET);
@@ -155,14 +157,24 @@ void bs_gl_vbup(void *dev, bs_vb *vb, const void **datas, const int32_t *counts,
             for (int i = 0; i < n; i++) total += counts[i] > 0 ? counts[i] : 0;
             const intptr_t bytes = total * vb->stride;
             const intptr_t size = cap <= SMALL_VB_BYTES && bytes <= cap ? cap : bytes;
-            if (size > 0) {
+            if (S.single && !S.ring && n == 1 && datas && datas[0] && counts[0] > 0 &&
+                counts[0] <= vb->capacity && size == bytes) {
+                /* One data-bearing store replacement instead of orphan +
+                 * SubData. With n = 0 the original skips its upload loop
+                 * (+0x29e990c, `cmp w22, #1; b.lt`) without reading datas or
+                 * counts, and still runs its state epilogue. */
+                bind(GL_ARRAY_BUFFER, vb->name);
+                data(GL_ARRAY_BUFFER, bytes, datas[0], GL_STREAM_DRAW);
+                ADD(C.single);
+                chunks = 0;
+            } else if (size > 0) {
                 bind(GL_ARRAY_BUFFER, vb->name);
                 data(GL_ARRAY_BUFFER, size, NULL, GL_STREAM_DRAW);
                 ADD(C.orphan);
             }
         }
     }
-    bs_gl_vbup_orig(dev, vb, datas, counts, n);
+    bs_gl_vbup_orig(dev, vb, datas, counts, chunks);
 }
 
 void bs_gl_vbup_config(const uint8_t *base, bool orphan, bool orphan_all, bool ring) {
@@ -172,9 +184,40 @@ void bs_gl_vbup_config(const uint8_t *base, bool orphan, bool orphan_all, bool r
     S.ring = ring;
 }
 
+void bs_gl_single_data_config(bool single) { S.single = single; }
+
 void bs_gl_get_stats(bs_gl_stats *o) {
     *o = (bs_gl_stats){ LOAD(C.orphan), LOAD(C.trail), LOAD(C.particle), LOAD(C.other),
-                        LOAD(C.ring), LOAD(C.trail_cap), LOAD(C.particle_cap) };
+                        LOAD(C.ring), LOAD(C.trail_cap), LOAD(C.particle_cap),
+                        LOAD(C.single) };
+}
+
+/* ---- kCGLCEMPEngine experiment ------------------------------------------- */
+
+#define CGL_MP_ENGINE 313
+
+/* Once, on the context the main thread presents with. Resolved at run time so
+ * the shim does not link OpenGL. */
+static void gl_mt_init(void) {
+    void *(*current)(void);
+    int (*is_enabled)(void *, int, int32_t *);
+    int (*enable)(void *, int);
+    *(void **)&current = dlsym(RTLD_DEFAULT, "CGLGetCurrentContext");
+    *(void **)&is_enabled = dlsym(RTLD_DEFAULT, "CGLIsEnabled");
+    *(void **)&enable = dlsym(RTLD_DEFAULT, "CGLEnable");
+    if (!current || !is_enabled || !enable) {
+        S.mt_done = true;
+        say("gl_mt(init) refused: CGL symbols not found");
+        return;
+    }
+    void *ctx = current();
+    if (!ctx) return;               /* try again at the next present */
+    S.mt_done = true;
+    int32_t was = 0, now = 0;
+    int err = is_enabled(ctx, CGL_MP_ENGINE, &was);
+    if (!err && !was) err = enable(ctx, CGL_MP_ENGINE);
+    const int err2 = is_enabled(ctx, CGL_MP_ENGINE, &now);
+    say("gl_mt(init) ctx=%p was=%d err=%d now=%d", ctx, (int)was, err ? err : err2, (int)now);
 }
 
 /* ---- -[NSCursor set] dedup ----------------------------------------------- */
@@ -275,6 +318,7 @@ void bs_gl_restore(void) {
 
 void bs_gl_frame(const bs_fps *fps, uint64_t now, bool paused) {
     static bool cursor_tried;
+    if (S.mt && !S.mt_done && pthread_main_np()) gl_mt_init();
     if (S.cursor && !cursor_tried) {
         cursor_tried = true;
         say(bs_cursor_install() ? "gl_opt cursor_dedup installed on -[NSCursor set]"
@@ -327,8 +371,8 @@ static void install_vbup(const bs_image_info *img) {
     }
     S.installed++;
     S.vbup_live = true;
-    say("gl_opt gl_orphan@0x%llx verified and installed (orphan=%d all=%d ring=%d)",
-        VBUP_OFFSET, S.orphan, S.orphan_all, S.ring);
+    say("gl_opt gl_orphan@0x%llx verified and installed (orphan=%d all=%d ring=%d "
+        "single_data=%d)", VBUP_OFFSET, S.orphan, S.orphan_all, S.ring, S.single);
 }
 
 /* The toggle bytes are data: verify the code that reads them. */
@@ -359,11 +403,14 @@ void bs_gl_setup(const bs_image_info *img, bs_gl_log_fn log) {
                       on("BS_GL_VBO_RING"));
     S.cursor = on("BS_CURSOR_DEDUP");
     S.lod = on("BS_ADAPTIVE_LOD");
+    S.single = on("BS_GL_SINGLE_DATA");
+    S.mt = on("BS_GL_MT");
     if (S.orphan || S.ring) install_vbup(img);
     if (S.lod) install_lod(img);
     if (S.cursor)
         say("gl_opt cursor_dedup armed: installs at the first present (NSCursor %s)",
             cursor_method() ? "found" : "not loaded yet");
+    if (S.mt) say("gl_mt armed: CGLEnable(kCGLCEMPEngine) at the first present");
     if (S.requested) say("gl_opt: %u/%u patches installed", S.installed, S.requested);
 }
 
@@ -372,7 +419,7 @@ void bs_gl_counts(unsigned *requested, unsigned *installed) {
     *installed = S.installed;
 }
 
-bool bs_gl_wants_present(void) { return S.cursor || S.lod_live; }
+bool bs_gl_wants_present(void) { return S.cursor || S.lod_live || S.mt; }
 bool bs_gl_wants_render(void) { return S.lod_live; }
 
 void bs_gl_log_stats(const char *why) {
@@ -381,11 +428,12 @@ void bs_gl_log_stats(const char *why) {
         bs_gl_get_stats(&s);
         say("gl_opt(%s) orphan_calls=%llu trail_calls=%llu particle_calls=%llu "
             "other_calls=%llu ring_uploads=%llu trail_cap_bytes=%llu "
-            "particle_cap_bytes=%llu", why, (unsigned long long)s.orphan_calls,
+            "particle_cap_bytes=%llu single_data_calls=%llu", why, (unsigned long long)s.orphan_calls,
             (unsigned long long)s.trail_calls, (unsigned long long)s.particle_calls,
             (unsigned long long)s.other_calls, (unsigned long long)s.ring_uploads,
             (unsigned long long)s.trail_cap_bytes,
-            (unsigned long long)s.particle_cap_bytes);
+            (unsigned long long)s.particle_cap_bytes,
+            (unsigned long long)s.single_data_calls);
     }
     if (S.cursor) {
         uint64_t p, d;

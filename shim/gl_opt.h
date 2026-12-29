@@ -6,6 +6,9 @@
  *                     offset-0 glBufferSubData (+0x29e98c4)
  *   BS_GL_ORPHAN_ALL  1 = also orphan every other VB up to 256 KB
  *   BS_GL_VBO_RING    1 = rotate 16 GL names per tracked VB instead (A/B)
+ *   BS_GL_SINGLE_DATA 1 = with BS_GL_ORPHAN, upload one-chunk writes with a
+ *                     single glBufferData when the store is that size
+ *   BS_GL_MT          1 = CGLEnable(kCGLCEMPEngine) once (experiment)
  *   BS_CURSOR_DEDUP   1 = drop repeated -[NSCursor set] within 100 ms
  *   BS_ADAPTIVE_LOD   1 = turn trails, then particles, off while p90 > 18 ms
  */
@@ -24,7 +27,7 @@ typedef void (*bs_gl_log_fn)(const char *line);
 void bs_gl_setup(const bs_image_info *img, bs_gl_log_fn log);
 void bs_gl_counts(unsigned *requested, unsigned *installed);
 void bs_gl_log_stats(const char *why);
-/* Cursor dedup and adaptive LOD are driven by the present hook. */
+/* Cursor dedup, the MT experiment and adaptive LOD are driven by the present hook. */
 bool bs_gl_wants_present(void);
 /* Adaptive LOD also needs the Render hook, for the pause flag. */
 bool bs_gl_wants_render(void);
@@ -44,8 +47,9 @@ void bs_gl_vbup(void *dev, bs_vb *vb, const void **datas, const int32_t *counts,
 void bs_gl_vbup_config(const uint8_t *base, bool orphan, bool orphan_all, bool ring);
 typedef struct {
     uint64_t orphan_calls, trail_calls, particle_calls, other_calls, ring_uploads,
-        trail_cap_bytes, particle_cap_bytes;
+        trail_cap_bytes, particle_cap_bytes, single_data_calls;
 } bs_gl_stats;
+void bs_gl_single_data_config(bool single);
 void bs_gl_get_stats(bs_gl_stats *out);
 
 /* Swizzle -[NSCursor set]; false if the class is not there. */

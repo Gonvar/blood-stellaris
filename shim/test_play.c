@@ -187,6 +187,89 @@ static void test_orphan(void) {
     free(base);
 }
 
+static struct { int n; const void *datas; const int32_t *counts; } ORIG;
+static void f_vbup_rec(void *dev, bs_vb *vb, const void **datas, const int32_t *counts, int n) {
+    (void)dev; (void)vb;
+    ORIG.n = n;
+    ORIG.datas = datas;
+    ORIG.counts = counts;
+}
+static const void *DATA_PTR;
+static void f_data_rec(uint32_t target, intptr_t size, const void *p, uint32_t usage) {
+    CHECK(target == 0x8892 && usage == 0x88E0);
+    DATA_PTR = p;
+    GLF.size = size;
+    GLF.datas++;
+}
+
+static void test_single_data(void) {
+    uint8_t *base = calloc(1, 0x3610000);
+    CHECK(base != NULL);
+    static bs_vb part = { 4, 1000000, 600 }, small = { 16, 100, 700 };
+    void *p = &part;
+    put(base, 0x36005f0, p);
+    put(base, 0x3604710, (void *)f_bind);
+    put(base, 0x3604718, (void *)f_data_rec);
+    bs_gl_vbup_orig = f_vbup_rec;
+    bs_gl_vbup_config(base, true, true, false);
+    bs_gl_single_data_config(true);
+    bs_gl_stats before, after;
+    bs_gl_get_stats(&before);
+
+    static const uint8_t payload[1600];
+    const void *datas[2] = { payload, payload };
+    int32_t counts[2] = { 100, 100 };
+    GLF.datas = 0;
+    bs_gl_vbup(NULL, &part, datas, counts, 1);      /* one call, no SubData */
+    CHECK(GLF.datas == 1 && DATA_PTR == payload && GLF.size == 400 && GLF.bound == 600);
+    CHECK(ORIG.n == 0);
+    bs_gl_vbup(NULL, &small, datas, counts, 1);     /* fills the whole store */
+    CHECK(GLF.datas == 2 && DATA_PTR == payload && GLF.size == 1600 && ORIG.n == 0);
+    counts[0] = 50;                                 /* partial small store */
+    bs_gl_vbup(NULL, &small, datas, counts, 1);
+    CHECK(GLF.datas == 3 && !DATA_PTR && GLF.size == 1600 && ORIG.n == 1);
+    bs_gl_vbup(NULL, &part, datas, counts, 2);      /* two chunks */
+    CHECK(!DATA_PTR && ORIG.n == 2);
+    counts[0] = part.capacity + 1;                  /* over capacity */
+    bs_gl_vbup(NULL, &part, datas, counts, 1);
+    CHECK(!DATA_PTR && ORIG.n == 1);
+    counts[0] = 100;
+    datas[0] = NULL;
+    bs_gl_vbup(NULL, &part, datas, counts, 1);
+    CHECK(!DATA_PTR && ORIG.n == 1);
+    bs_gl_get_stats(&after);
+    CHECK(after.single_data_calls - before.single_data_calls == 2);
+    bs_gl_single_data_config(false);
+    free(base);
+}
+
+static bool active_flag;
+static bool f_active(void) { return active_flag; }
+static int slept;
+static void f_sleep(const int64_t *ns) { (void)ns; slept++; }
+
+static void test_idle_sleep(void) {
+    bs_play_test_sleep(24000000, f_active, f_sleep);
+    const int64_t ns = 1000000;
+    active_flag = true;
+    bs_play_limiter_sleep(&ns);                     /* no in-game state yet */
+    set_state(4, 0, 0);
+    bs_play_note_idler(idler);
+    bs_play_limiter_sleep(&ns);                     /* skipped */
+    active_flag = false;
+    bs_play_limiter_sleep(&ns);                     /* backgrounded */
+    active_flag = true;
+    set_state(4, 1, 0);
+    bs_play_note_idler(idler);
+    bs_play_limiter_sleep(&ns);                     /* paused */
+    set_state(2, 0, 0);
+    bs_play_note_idler(idler);
+    bs_play_limiter_sleep(&ns);                     /* normal speed */
+    uint64_t skipped, passed;
+    bs_play_sleep_counts(&skipped, &passed);
+    CHECK(skipped == 1 && passed == 4 && slept == 4);
+}
+
 /* A stand-in NSCursor: the test does not link AppKit. */
 static int cursor_sets;
 static void fake_set(id self, SEL cmd) { (void)self; (void)cmd; cursor_sets++; }
@@ -278,6 +361,8 @@ int main(void) {
     test_meter();
     test_governor();
     test_orphan();
+    test_single_data();
+    test_idle_sleep();
     test_cursor();
     test_lod();
     test_real_blood();

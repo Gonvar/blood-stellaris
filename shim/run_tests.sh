@@ -11,6 +11,7 @@ fail() { echo "FAIL: $*"; cat "$LOG"; exit 1; }
 ./test_hook
 ./test_perf
 ./test_play
+./test_mesh
 
 read -r HOT ADRP SITE GATE RENDER <<<"$(./test_target --offsets)"
 OFFSETS="$HOT:entry,$ADRP,$SITE"
@@ -76,6 +77,13 @@ rc=0
 BS_DRY_RUN=1 BS_TARGET_FPS=60 BS_NO_VSYNC=1 run probe "$STUB" >/dev/null || rc=$?
 [ "$rc" = 3 ] || fail "play: dry run must report refused patches (rc=$rc)"
 grep -q '0/4 play patches' "$LOG" || fail "play: something was patched"
+
+# Phase 4A patches refuse a foreign binary too.
+rc=0
+BS_DRY_RUN=1 BS_MESH_SORT=1 BS_NO_IDLE_SLEEP=1 run probe "$STUB" >/dev/null || rc=$?
+[ "$rc" = 3 ] || fail "phase4: dry run must report refused patches (rc=$rc)"
+grep -q '0/1 mesh patches' "$LOG" || fail "mesh: something was patched"
+grep -q '0/2 play patches' "$LOG" || fail "idle sleep: something was patched"
 
 # Dry run: patches, then exits before main() prints anything.
 out="$(BS_DRY_RUN=1 run probe "$STUB")" || fail "dry run status"

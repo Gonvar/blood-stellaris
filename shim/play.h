@@ -11,6 +11,9 @@
  *   BS_COALESCE_EVENTS  poll OS events at most every 16 ms between batched ticks
  *                       (default: 1 with BS_TARGET_FPS)
  *   BS_NO_VSYNC         1 = force the GL swap interval to 0
+ *   BS_NO_IDLE_SLEEP    1 = skip Idle's frame-limiter sleep in an unpaused,
+ *                       frontmost, fastest-speed game; time (never skip) the
+ *                       save task's completion poll
  */
 #ifndef BS_PLAY_H
 #define BS_PLAY_H
@@ -38,6 +41,13 @@ void bs_play_render(bs_render_fn orig, void *idler, uint64_t run_sim);
 void bs_play_reset_fps(void);
 void bs_play_log_stats(const char *why);
 void bs_play_shutdown(void);
+
+/* ---- idle sleep, exposed for the unit tests ------------------------------ */
+
+void bs_play_test_sleep(uint64_t cnt_hz, bool (*active)(void), void (*orig)(const int64_t *));
+void bs_play_note_idler(const void *idler);
+void bs_play_limiter_sleep(const int64_t *ns);
+void bs_play_sleep_counts(uint64_t *skipped, uint64_t *passed);
 
 /* ---- governor core, exposed for the unit tests --------------------------- */
 

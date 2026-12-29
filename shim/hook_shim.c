@@ -25,6 +25,8 @@
  *                    opt-in performance patches, see perf.h
  *   BS_GL_ORPHAN, BS_CURSOR_DEDUP, BS_ADAPTIVE_LOD, ...
  *                    opt-in render patches, see gl_opt.h
+ *   BS_MESH_SORT, BS_MESH_LOD, BS_MESH_CENSUS, ...
+ *                    opaque mesh queue, see mesh_opt.h
  */
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -42,6 +44,7 @@
 
 #include "arm64_hook.h"
 #include "gl_opt.h"
+#include "mesh_opt.h"
 #include "perf.h"
 #include "play.h"
 
@@ -211,6 +214,7 @@ static void log_stats(const char *why) {
     bs_perf_log_stats(why);
     bs_play_log_stats(why);
     bs_gl_log_stats(why);
+    bs_mesh_log_stats(why);
     for (unsigned i = 0; i < G.nslots; i++) {
         hook_slot *s = &G.slots[i];
         if (!s->hook.installed) continue;
@@ -737,6 +741,9 @@ static void setup(void) {
     bs_gl_setup(&perf_img, perf_log);
     bs_gl_counts(&requested, &installed);
     G.armed |= installed > 0;
+    bs_mesh_setup(&perf_img, perf_log);
+    bs_mesh_counts(&requested, &installed);
+    G.armed |= installed > 0;
 
     const char *offsets = getenv("BS_HOOK_OFFSET");
     if (offsets && *offsets) {
@@ -775,11 +782,15 @@ static void shim_init(void) {
         unsigned play_requested, play_installed, gl_requested, gl_installed;
         bs_play_counts(&play_requested, &play_installed);
         bs_gl_counts(&gl_requested, &gl_installed);
+        unsigned mesh_requested, mesh_installed;
+        bs_mesh_counts(&mesh_requested, &mesh_installed);
         logf_("dry run: %u/%u hooks installed, %u/%u perf patches, %u/%u play patches, "
-              "%u/%u gl patches; exiting before main()", ok, G.nslots, installed,
-              requested, play_installed, play_requested, gl_installed, gl_requested);
+              "%u/%u gl patches, %u/%u mesh patches; exiting before main()", ok,
+              G.nslots, installed, requested, play_installed, play_requested,
+              gl_installed, gl_requested, mesh_installed, mesh_requested);
         _exit(G.nslots && ok == G.nslots && installed == requested &&
-              play_installed == play_requested && gl_installed == gl_requested ? 0 : 3);
+              play_installed == play_requested && gl_installed == gl_requested &&
+              mesh_installed == mesh_requested ? 0 : 3);
     }
 }
 

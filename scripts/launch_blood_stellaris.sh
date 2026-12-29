@@ -15,6 +15,10 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                                  [--no-target-copy|--target-copy]
                                  [--cursor-dedup|--no-cursor-dedup]
                                  [--adaptive-lod] [--threads N]
+                                 [--mesh-sort|--no-mesh-sort] [--mesh-lod]
+                                 [--mesh-census] [--gl-mt]
+                                 [--gl-single-data|--no-gl-single-data]
+                                 [--no-idle-sleep|--allow-idle-sleep]
                                  [-- game args...]
   --vanilla   no injection at all
   --probe     hook and count, every call passes through (default)
@@ -46,6 +50,8 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
   --no-vsync       force the GL swap interval to 0 (BS_NO_VSYNC=1)
   --play60         --active --hz 60 --target-fps 60 --coalesce-events --no-vsync
                    --phase2 --gl-orphan --no-target-copy --cursor-dedup
+                   --gl-single-data --mesh-sort --no-idle-sleep
+                   and BS_GL_ORPHAN_ALL=1
                    A BS_* variable set to 0 still wins, e.g. BS_GL_ORPHAN=0
   --gl-orphan      orphan the trail/particle vertex buffers before each upload
                    (BS_GL_ORPHAN=1; BS_GL_ORPHAN_ALL=1 adds small VBs)
@@ -55,6 +61,18 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
   --adaptive-lod   hide trails, then particles, while p90 frame time > 18 ms
                    (BS_ADAPTIVE_LOD=1; off by default)
   --no-gl-orphan / --target-copy / --no-cursor-dedup
+                   leave that patch out, also from --play60
+  --gl-single-data one glBufferData per one-chunk upload, needs orphaning
+                   (BS_GL_SINGLE_DATA=1)
+  --mesh-sort      group the opaque ship queue by mesh (BS_MESH_SORT=1)
+  --mesh-lod       drop sub-2.5px meshes when > 500 are queued (BS_MESH_LOD=1;
+                   changes visuals, off by default; BS_MESH_LOD_PX/_MIN/_MAX_R,
+                   BS_MESH_MAX_DRAWS=N caps the draws for A/B)
+  --mesh-census    count the queue and projected sizes only (BS_MESH_CENSUS=1)
+  --gl-mt          CGL multithreaded engine experiment (BS_GL_MT=1; off)
+  --no-idle-sleep  skip Idle's frame-limiter sleep in an unpaused fastest-speed
+                   game and time the save wait (BS_NO_IDLE_SLEEP=1)
+  --no-mesh-sort / --no-gl-single-data / --allow-idle-sleep
                    leave that patch out, also from --play60
   --threads N      pass threads=N to the game (job worker count, 1-64)
   (none of the patches work with --vanilla)
@@ -71,7 +89,9 @@ coalesce="${BS_COALESCE_EVENTS:-}" novsync="${BS_NO_VSYNC:-0}"
 worker="${BS_WORKER_OPT:-0}" math="${BS_FAST_MATH:-0}" prefetch="${BS_PREFETCH:-0}" opinion="${BS_OPINION_CACHE:-0}"
 orphan="${BS_GL_ORPHAN:-0}" ring="${BS_GL_VBO_RING:-0}" nocopy="${BS_NO_TARGET_COPY:-0}"
 cursor="${BS_CURSOR_DEDUP:-0}" lod="${BS_ADAPTIVE_LOD:-0}"
-threads="" no_orphan=0 keep_copy=0 no_cursor=0
+orphan_all="${BS_GL_ORPHAN_ALL:-0}" single="${BS_GL_SINGLE_DATA:-0}" glmt="${BS_GL_MT:-0}"
+msort="${BS_MESH_SORT:-0}" mlod="${BS_MESH_LOD:-0}" census="${BS_MESH_CENSUS:-0}" nosleep="${BS_NO_IDLE_SLEEP:-0}"
+threads="" no_orphan=0 keep_copy=0 no_cursor=0 no_msort=0 no_single=0 keep_sleep=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --vanilla) mode=vanilla turbo=0 ;;
@@ -96,6 +116,15 @@ while [ $# -gt 0 ]; do
         --cursor-dedup) cursor=1 ;;
         --no-cursor-dedup) no_cursor=1 ;;
         --adaptive-lod) lod=1 ;;
+        --mesh-sort) msort=1 ;;
+        --no-mesh-sort) no_msort=1 ;;
+        --mesh-lod) mlod=1 ;;
+        --mesh-census) census=1 ;;
+        --gl-single-data) single=1 ;;
+        --no-gl-single-data) no_single=1 ;;
+        --gl-mt) glmt=1 ;;
+        --no-idle-sleep) nosleep=1 ;;
+        --allow-idle-sleep) keep_sleep=1 ;;
         --threads) [ $# -ge 2 ] || { usage >&2; exit 2; }; threads="$2"; shift ;;
         --target-fps) [ $# -ge 2 ] || { usage >&2; exit 2; }; target="$2"; shift ;;
         --warp-min) [ $# -ge 2 ] || { usage >&2; exit 2; }; wmin="$2"; shift ;;
@@ -107,7 +136,9 @@ while [ $# -gt 0 ]; do
                   worker="${BS_WORKER_OPT:-1}" math="${BS_FAST_MATH:-1}"
                   prefetch="${BS_PREFETCH:-1}" opinion="${BS_OPINION_CACHE:-1}"
                   orphan="${BS_GL_ORPHAN:-1}" nocopy="${BS_NO_TARGET_COPY:-1}"
-                  cursor="${BS_CURSOR_DEDUP:-1}" ;;
+                  cursor="${BS_CURSOR_DEDUP:-1}"
+                  orphan_all="${BS_GL_ORPHAN_ALL:-1}" single="${BS_GL_SINGLE_DATA:-1}"
+                  msort="${BS_MESH_SORT:-1}" nosleep="${BS_NO_IDLE_SLEEP:-1}" ;;
         --auto-cmd) [ $# -ge 2 ] || { usage >&2; exit 2; }; auto="$2"; shift ;;
         -h|--help) usage; exit 0 ;;
         --) shift; break ;;
@@ -118,6 +149,9 @@ done
 [ "$no_orphan" = 0 ] || orphan=0
 [ "$keep_copy" = 0 ] || nocopy=0
 [ "$no_cursor" = 0 ] || cursor=0
+[ "$no_msort" = 0 ] || msort=0
+[ "$no_single" = 0 ] || single=0
+[ "$keep_sleep" = 0 ] || nosleep=0
 [ -z "$threads" ] || { [[ "$threads" =~ ^[0-9]{1,2}$ ]] && ((10#$threads >= 1 && 10#$threads <= 64)); } ||
     { echo "--threads must be 1-64" >&2; exit 2; }
 [[ "$hz" =~ ^[0-9]{1,4}$ ]] && ((10#$hz >= 4 && 10#$hz <= 1000)) ||
@@ -158,7 +192,7 @@ args=(-gdpr-compliant "$@")
 
 if [ "$mode" = vanilla ]; then
     [ -z "$auto" ] || { echo "--auto-cmd/BS_AUTO_CMD needs the shim; use --probe" >&2; exit 2; }
-    case "$worker$math$prefetch$opinion$novsync$coalesce$orphan$ring$nocopy$cursor$lod${target#0}" in
+    case "$worker$math$prefetch$opinion$novsync$coalesce$orphan$ring$nocopy$cursor$lod$orphan_all$single$glmt$msort$mlod$census$nosleep${target#0}" in
         *[1-9]*) echo "performance patches need the shim; use --probe or --turbo" >&2; exit 2 ;;
     esac
     unset DYLD_INSERT_LIBRARIES
@@ -177,6 +211,8 @@ export BS_TARGET_FPS="$target" BS_WARP_MIN_N="$wmin" BS_WARP_MAX_N="$wmax"
 export BS_COALESCE_EVENTS="$coalesce" BS_NO_VSYNC="$novsync"
 export BS_GL_ORPHAN="$orphan" BS_GL_VBO_RING="$ring" BS_NO_TARGET_COPY="$nocopy"
 export BS_CURSOR_DEDUP="$cursor" BS_ADAPTIVE_LOD="$lod"
+export BS_GL_ORPHAN_ALL="$orphan_all" BS_GL_SINGLE_DATA="$single" BS_GL_MT="$glmt"
+export BS_MESH_SORT="$msort" BS_MESH_LOD="$mlod" BS_MESH_CENSUS="$census" BS_NO_IDLE_SLEEP="$nosleep"
 if [ "$check" = 1 ]; then export BS_DRY_RUN=1; else unset BS_DRY_RUN; fi
 unset BS_SKIP_UUID_CHECK
 

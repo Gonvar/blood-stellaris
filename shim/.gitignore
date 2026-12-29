@@ -3,3 +3,4 @@ test_target
 libblood_stub.dylib
 test_perf
 test_play
+test_mesh

@@ -1,0 +1,77 @@
+/*
+ * Phase 4A: census, grouping and sub-pixel LOD for the opaque layer-1 mesh
+ * queue of Stellaris v4.6.2 arm64.
+ *
+ * The queue (base+0x35c68a0) is read by the consumer +0x2559380 and only by it
+ * during that call, so every change is made on a private copy that is swapped
+ * in for the duration of the call at +0x25319a8 and swapped out right after.
+ *
+ * Env:
+ *   BS_MESH_CENSUS    1 = count only (the queue is left alone)
+ *   BS_MESH_SORT      1 = group records by (resource, level, object flag byte)
+ *   BS_MESH_LOD       1 = drop records under BS_MESH_LOD_PX when more than
+ *                     BS_MESH_LOD_MIN are queued
+ *   BS_MESH_LOD_PX    projected bounding-sphere diameter in pixels (2.5)
+ *   BS_MESH_LOD_MIN   queue size above which LOD acts (500)
+ *   BS_MESH_LOD_MAX_R never drop objects with a larger world radius (0 = off)
+ *   BS_MESH_MAX_DRAWS keep only the N largest records on screen (0 = off; A/B)
+ */
+#ifndef BS_MESH_OPT_H
+#define BS_MESH_OPT_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "arm64_hook.h"
+
+typedef void (*bs_mesh_log_fn)(const char *line);
+
+/* Read the environment and install. Call once, single-threaded. */
+void bs_mesh_setup(const bs_image_info *img, bs_mesh_log_fn log);
+void bs_mesh_counts(unsigned *requested, unsigned *installed);
+void bs_mesh_log_stats(const char *why);
+
+/* ---- internals, exposed for the unit tests ------------------------------- */
+
+#define BS_MESH_MAX_RECS 16384
+
+typedef struct {
+    int32_t level;
+    uint32_t pad;
+    void *object;
+    float m[16];                    /* column-major world matrix */
+} bs_mesh_rec;
+_Static_assert(sizeof(bs_mesh_rec) == 0x50, "record stride");
+
+typedef struct {
+    void *vtable;
+    bs_mesh_rec *recs;              /* +0x08 */
+    int32_t capacity, count;        /* +0x10, +0x14 */
+} bs_mesh_queue;
+_Static_assert(sizeof(bs_mesh_queue) == 0x18, "queue layout");
+
+typedef struct {
+    bool sort, lod, census;
+    float lod_px, lod_max_r;
+    uint32_t lod_min, max_draws;
+    /* An object's bounds are trusted only if its vtable lies in
+     * [image_lo, image_hi) and uses these two methods. */
+    uintptr_t image_lo, image_hi, sphere_fn, queue_fn;
+} bs_mesh_cfg;
+
+typedef uint64_t (*bs_mesh_render_fn)(void *gfx, const void *camera, uint64_t layer,
+                                      uint64_t w3, uint64_t w4);
+
+void bs_mesh_config(const bs_mesh_cfg *cfg);
+uint64_t bs_mesh_run(bs_mesh_queue *q, bs_mesh_render_fn orig, void *gfx,
+                     const void *camera, uint64_t layer, uint64_t w3, uint64_t w4);
+
+typedef struct {
+    uint64_t frames, total_recs, max_recs, distinct_res, groups, grouped_frames,
+        lod_culled, capped, unknown, cam_rejected, overflow, runs_in, runs_out,
+        anomalies;
+} bs_mesh_stats;
+void bs_mesh_get_stats(bs_mesh_stats *out);
+void bs_mesh_reset_stats(void);
+
+#endif

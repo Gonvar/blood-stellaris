@@ -1,6 +1,8 @@
 /* Phase 2C: see play.h. Offsets are from the image base (RE: UpdateTurnTick
  * +0x970ed0, InGameIdler::Render +0x973748, SDL Cocoa GL +0x26c5760). */
 #include <dlfcn.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdatomic.h>
@@ -24,6 +26,7 @@
 #define TICKS_PER_TURN_OFFSET 0x35b5cfcull
 #define SPEED_FASTEST 4
 #define EVENT_POLL_MS 16u
+#define SLEEP_STATE_MS 1000u      /* an idler state older than this is ignored */
 #define MAX_SAMPLE_S 10u
 
 typedef struct { uint64_t offset; size_t len; uint64_t hash; } site;
@@ -42,12 +45,15 @@ static const site WARP_SITES[] = {
 };
 static const site EVENT_SITES[] = { { 0x971140, 0x1c, 0xfd6dd55c911fff3full } };
 static const site VSYNC_SITES[] = { { 0x26c5760, 0x80, 0x15f95e71dfb019a7ull } };
+/* CGameIdler::Idle's frame limiter, and the save task's 1 ms completion poll. */
+static const site LIMITER_SITES[] = { { 0x7ac178, 0x54, 0x26bf0fbeee98139bull } };
+static const site SAVE_WAIT_SITES[] = { { 0xc1f340, 0x48, 0x6e1a40cce2a1e269ull } };
 #define COUNT_OF(a) (sizeof (a) / sizeof *(a))
 
 static struct {
     /* configuration */
     uint32_t target_fps, min_n, max_n;
-    bool coalesce, no_vsync, fps_on, force_present;
+    bool coalesce, no_vsync, fps_on, force_present, no_idle_sleep;
     /* installation */
     const bs_image_info *img;
     bs_play_log_fn log;
@@ -69,6 +75,10 @@ static struct {
     uint64_t idle_paused, idle_speed, idle_mp, no_tick;
     /* event coalescing and vsync */
     uint64_t last_poll, polls, polls_skipped;
+    /* idle sleep */
+    bool limiter_live, save_wait_live, running_fastest;
+    uint64_t state_time, sleep_skipped, sleep_passed, save_waits, save_wait_ticks;
+    bool (*app_active)(void);
 } V;
 
 static bs_fps g_fps;
@@ -101,10 +111,13 @@ void bs_play_config(void) {
     V.no_vsync = env_long("BS_NO_VSYNC", 0) == 1;
     V.fps_on = env_long("BS_FPS", 1) != 0;
     V.force_present = env_long("BS_FORCE_PRESENT", 1) != 0;
+    V.no_idle_sleep = env_long("BS_NO_IDLE_SLEEP", 0) == 1;
 }
 
 uint32_t bs_play_target_fps(void) { return V.target_fps; }
-bool bs_play_wants_render(void) { return V.target_fps > 0 || bs_gl_wants_render(); }
+bool bs_play_wants_render(void) {
+    return V.target_fps > 0 || V.no_idle_sleep || bs_gl_wants_render();
+}
 
 /* ---- governor ------------------------------------------------------------ */
 
@@ -202,11 +215,68 @@ static uint64_t turn_detour(void *idler, float dt) {
     return turn_orig(idler, dt);
 }
 
+/* ---- idle sleep ---------------------------------------------------------- */
+
+static bool app_is_active(void) {
+    Class cls = objc_getClass("NSApplication");
+    if (!cls) return false;
+    id app = ((id (*)(Class, SEL))objc_msgSend)(cls, sel_registerName("sharedApplication"));
+    return app && ((BOOL (*)(id, SEL))objc_msgSend)(app, sel_registerName("isActive"));
+}
+
+static void note_idler(const uint8_t *idler) {
+    int32_t speed;
+    memcpy(&speed, idler + IDLER_SPEED, sizeof speed);
+    V.running_fastest = speed == SPEED_FASTEST && !idler[IDLER_PAUSED];
+    V.state_time = cntvct();
+}
+
+typedef void (*sleep_fn)(const int64_t *ns);
+static sleep_fn limiter_orig, save_wait_orig;
+
+/* Skip only in an unpaused fastest-speed game that was just rendered and is in
+ * front; paused games, menus and a backgrounded app keep sleeping. */
+void bs_play_limiter_sleep(const int64_t *ns) {
+    if (pthread_main_np() && V.running_fastest &&
+        cntvct() - V.state_time < V.cnt_hz * SLEEP_STATE_MS / 1000u &&
+        V.app_active && V.app_active()) {
+        V.sleep_skipped++;
+        return;
+    }
+    V.sleep_passed++;
+    if (limiter_orig) limiter_orig(ns);
+}
+
+/* Never skipped: the main thread is waiting for the save task to finish. */
+static void save_wait_detour(const int64_t *ns) {
+    const uint64_t t0 = cntvct();
+    save_wait_orig(ns);
+    if (!pthread_main_np()) return;
+    V.save_waits++;
+    V.save_wait_ticks += cntvct() - t0;
+}
+
+void bs_play_test_sleep(uint64_t cnt_hz, bool (*active)(void), void (*orig)(const int64_t *)) {
+    V.cnt_hz = cnt_hz;
+    V.app_active = active;
+    limiter_orig = orig;
+    V.sleep_skipped = V.sleep_passed = V.state_time = 0;
+    V.running_fastest = false;
+}
+
+void bs_play_sleep_counts(uint64_t *skipped, uint64_t *passed) {
+    *skipped = V.sleep_skipped;
+    *passed = V.sleep_passed;
+}
+
+void bs_play_note_idler(const void *idler) { note_idler(idler); }
+
 /* ---- rendering ----------------------------------------------------------- */
 
 void bs_play_render(bs_render_fn orig, void *idler, uint64_t run_sim) {
     if (bs_gl_wants_render())
         V.game_paused = ((const uint8_t *)idler)[IDLER_PAUSED] != 0;
+    if (V.no_idle_sleep) note_idler(idler);
     if (!V.gov_live) {
         orig(idler, run_sim);
         return;
@@ -306,7 +376,7 @@ static bool done(const char *name, uint64_t offset, bs_hook_status rc) {
 
 static bool call_patch(const char *name, uint64_t offset, const site *sites,
                        size_t n, void *replacement, void *orig) {
-    static bs_hook hooks[3];
+    static bs_hook hooks[5];
     static unsigned used;
     V.requested++;
     if (used == COUNT_OF(hooks) || !verified(sites, n)) {
@@ -376,6 +446,15 @@ void bs_play_setup(const bs_image_info *img, void *blood, bool builtin_hooks,
         V.events_live = call_patch("event_coalesce", 0x971154, EVENT_SITES,
                                    COUNT_OF(EVENT_SITES), (void *)poll_detour,
                                    &poll_orig);
+    if (V.no_idle_sleep) {
+        V.app_active = app_is_active;
+        V.limiter_live = call_patch("idle_limiter", 0x7ac1c8, LIMITER_SITES,
+                                    COUNT_OF(LIMITER_SITES),
+                                    (void *)bs_play_limiter_sleep, &limiter_orig);
+        V.save_wait_live = call_patch("save_wait_meter", 0xc1f37c, SAVE_WAIT_SITES,
+                                      COUNT_OF(SAVE_WAIT_SITES),
+                                      (void *)save_wait_detour, &save_wait_orig);
+    }
     if (V.no_vsync) {
         static bs_hook hook;
         V.requested++;
@@ -421,6 +500,11 @@ void bs_play_log_stats(const char *why) {
         say("warp(%s) idle_paused=%llu idle_speed=%llu idle_mp=%llu no_tick=%llu", why,
             (unsigned long long)V.idle_paused, (unsigned long long)V.idle_speed,
             (unsigned long long)V.idle_mp, (unsigned long long)V.no_tick);
+    if (V.limiter_live || V.save_wait_live)
+        say("idle_sleep(%s) skipped=%llu passed=%llu save_wait_sleeps=%llu "
+            "save_wait_ms=%.1f", why, (unsigned long long)V.sleep_skipped,
+            (unsigned long long)V.sleep_passed, (unsigned long long)V.save_waits,
+            (double)V.save_wait_ticks * 1e3 / (double)V.cnt_hz);
     if (V.events_live)
         say("stats(%s) events polled=%llu coalesced=%llu", why,
             (unsigned long long)V.polls, (unsigned long long)V.polls_skipped);

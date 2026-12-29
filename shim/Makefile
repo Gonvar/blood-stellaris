@@ -2,17 +2,18 @@ CC      := clang
 CFLAGS  := -arch arm64 -mmacosx-version-min=14.0 -O2 -g0 -std=gnu11 -Wall -Wextra -Werror
 BUILD   := ../build
 DYLIB   := $(BUILD)/libstellaris_hook.dylib
-TESTS   := test_hook test_perf test_play test_target libblood_stub.dylib
+TESTS   := test_hook test_perf test_play test_mesh test_target libblood_stub.dylib
 PLAY    := play.c fps_meter.c gl_opt.c
+MESH    := mesh_opt.c
 LIBS    := -lobjc
 PERF    := perf_kernels.c perf_thunks.S
 
 all: $(DYLIB)
 
-$(DYLIB): arm64_hook.c hook_shim.c thunk.S $(PERF) $(PLAY) arm64_hook.h perf.h play.h fps_meter.h gl_opt.h
+$(DYLIB): arm64_hook.c hook_shim.c thunk.S $(PERF) $(PLAY) $(MESH) arm64_hook.h perf.h play.h fps_meter.h gl_opt.h mesh_opt.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -dynamiclib -install_name @rpath/$(notdir $@) \
-	    -o $@ arm64_hook.c hook_shim.c thunk.S $(PERF) $(PLAY) $(LIBS)
+	    -o $@ arm64_hook.c hook_shim.c thunk.S $(PERF) $(PLAY) $(MESH) $(LIBS)
 
 test_hook: test_hook.c test_funcs.S arm64_hook.c arm64_hook.h
 	$(CC) $(CFLAGS) -o $@ test_hook.c test_funcs.S arm64_hook.c
@@ -22,6 +23,9 @@ test_perf: test_perf.c $(PERF) arm64_hook.c arm64_hook.h perf.h
 
 test_play: test_play.c $(PLAY) $(PERF) arm64_hook.c arm64_hook.h perf.h play.h fps_meter.h gl_opt.h
 	$(CC) $(CFLAGS) -o $@ test_play.c $(PLAY) $(PERF) arm64_hook.c $(LIBS)
+
+test_mesh: test_mesh.c $(MESH) arm64_hook.c arm64_hook.h mesh_opt.h
+	$(CC) $(CFLAGS) -o $@ test_mesh.c $(MESH) arm64_hook.c
 
 test_target: test_target.c test_funcs.S
 	$(CC) $(CFLAGS) -o $@ test_target.c test_funcs.S
