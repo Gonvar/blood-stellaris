@@ -50,6 +50,10 @@ static const site DEADLINE_SITES[] = {
     { 0x971054, 0x30, 0xf04aac80aaaeae93ull },     /* sets w20's limit, w21 */
     { 0x971140, 0x1c, 0xfd6dd55c911fff3full },
 };
+/* A gate call site: after a "yes" it still tests idler+0x5b8, this byte,
+ * ticks_per_turn == 1 and gamestate+0x98 (all 107 sites read the byte). */
+static const site PUMP_FLAG_SITES[] = { { 0x7b3ba8, 0x2c, 0x1925ff316d29620dull } };
+#define PUMP_FLAG_OFFSET 0x35b5d00ull
 static const site VSYNC_SITES[] = { { 0x26c5760, 0x80, 0x15f95e71dfb019a7ull } };
 /* CGameIdler::Idle's frame limiter, and the save task's 1 ms completion poll. */
 static const site LIMITER_SITES[] = { { 0x7ac178, 0x54, 0x26bf0fbeee98139bull } };
@@ -89,6 +93,9 @@ static struct {
     bool deadline, deadline_live, speed_first, warping;
     double share_min;
     uint64_t cut_budget, turn_start, tick_ema, tick_nested, share_interval;
+    uint64_t turn_end, tail_ema;    /* last tick batch end; batch end -> present */
+    uint64_t share_next, share_yes, share_blocked;
+    const uint8_t *pump_flag;
     int32_t share_saved;
     uint64_t deadline_cuts, warp_frames, warp_ticks, n1_frames, share_frames;
 } V;
@@ -152,7 +159,7 @@ bool bs_gov_start(const bs_warp_api *api, uint32_t target_fps, uint32_t min_n,
     V.cut_budget = V.speed_first ? V.budget * 4 / 3 : V.budget;
     V.max_n = max_n;
     V.warping = V.deadline_live = bs_share_active = false;
-    V.tick_ema = 0;
+    V.tick_ema = V.tail_ema = V.turn_end = V.share_next = 0;
     V.current_n = 1;
     V.prev_now = V.render_ema = V.nested_render = V.outer_render = 0;
     V.idle_paused = V.idle_speed = V.idle_mp = V.no_tick = 0;
@@ -250,6 +257,7 @@ static uint64_t turn_detour(void *idler, float dt) {
         V.warp_frames++;
         V.warp_ticks += ran;
         V.n1_frames += ran == 1;
+        V.turn_end = cntvct();
     }
     return r;
 }
@@ -257,9 +265,10 @@ static uint64_t turn_detour(void *idler, float dt) {
 /* ---- deadline cut and sim share ------------------------------------------ */
 
 bool bs_deadline_last(uint32_t index, uint32_t max_n, uint64_t elapsed, uint64_t tick_ema,
-                      uint64_t render_ema, uint64_t budget) {
-    /* This tick and one more, plus the render, must still fit the frame. */
-    return index + 1 >= max_n || elapsed + 2 * tick_ema + render_ema > budget;
+                      uint64_t tail, uint64_t budget) {
+    /* This tick, one more with 15% headroom, and everything between the batch
+     * and the present must still fit the frame. */
+    return index + 1 >= max_n || elapsed + tick_ema + tick_ema * 23 / 20 + tail > budget;
 }
 
 /* Called by bs_poll_cut_thunk before each inline tick. */
@@ -270,7 +279,10 @@ uint32_t bs_tick_is_last(uint32_t index) {
      * window, loading), at the start of this turn. */
     const uint64_t start = V.last_present && now - V.last_present < 8 * V.budget
                                ? V.last_present : V.turn_start;
-    if (!bs_deadline_last(index, V.current_n, now - start, V.tick_ema, V.render_ema,
+    /* The tail is Render plus the Idle work between the ticks and it; `elapsed`
+     * already covers the work before the ticks. */
+    const uint64_t tail = V.tail_ema > V.render_ema ? V.tail_ema : V.render_ema;
+    if (!bs_deadline_last(index, V.current_n, now - start, V.tick_ema, tail,
                           V.cut_budget))
         return 0;
     if (index + 1 < V.current_n) V.deadline_cuts++;
@@ -308,7 +320,22 @@ static void tick_exit(uint64_t elapsed) {
     V.tick_ema = V.tick_ema ? (V.tick_ema * 3 + cost) / 4 : cost;
 }
 
-bool bs_play_share_gate(void) { return cntvct() - V.last_present >= V.share_interval; }
+/*
+ * A "yes" does not guarantee a frame: the call site has conditions of its own,
+ * and a rejected yes leaves last_present where it was. So a yes is also claimed
+ * here, for one frame budget, or every following call would be a yes too.
+ */
+bool bs_play_share_gate(void) {
+    const uint64_t now = cntvct();
+    if (now < V.share_next || now - V.last_present < V.share_interval) return false;
+    if (V.pump_flag && !*V.pump_flag) {
+        V.share_blocked++;
+        return false;
+    }
+    V.share_next = now + V.budget;
+    V.share_yes++;
+    return true;
+}
 
 void bs_play_test_deadline(uint32_t max_n, double share, uint64_t tick_ema,
                            uint64_t render_ema) {
@@ -317,7 +344,7 @@ void bs_play_test_deadline(uint32_t max_n, double share, uint64_t tick_ema,
     V.share_min = share;
     V.tick_ema = tick_ema;
     V.render_ema = render_ema;
-    V.last_present = 0;
+    V.last_present = V.tail_ema = V.turn_end = V.share_next = 0;
     V.turn_start = cntvct();
     bs_tick_enter_hook = tick_enter;
     bs_tick_exit_hook = tick_exit;
@@ -414,6 +441,21 @@ void bs_play_render(bs_render_fn orig, void *idler, uint64_t run_sim) {
     }
 }
 
+/* A swapped frame. The first one outside a tick after a batch times the tail. */
+static void note_present(uint64_t now) {
+    if (V.turn_end && atomic_load_explicit(&bs_tick_depth, memory_order_relaxed) == 0) {
+        const uint64_t tail = now - V.turn_end;
+        if (tail < 8 * V.budget)
+            V.tail_ema = V.tail_ema ? (V.tail_ema * 7 + tail) / 8 : tail;
+        V.turn_end = 0;
+    }
+    V.last_present = now;
+}
+
+void bs_play_test_turn_end(uint64_t now) { V.turn_end = now; }
+void bs_play_test_present(uint64_t now) { note_present(now); }
+void bs_play_test_pump_flag(const uint8_t *flag) { V.pump_flag = flag; }
+
 typedef void (*present_fn)(void *gfx);
 static present_fn present_orig;
 
@@ -425,7 +467,7 @@ static void present_detour(void *gfx) {
         const uint64_t now = cntvct();
         V.presents++;
         V.share_frames += bs_share_active;
-        V.last_present = now;
+        note_present(now);
         bs_fps_frame(&g_fps, now);
         bs_gl_frame(&g_fps, now, V.game_paused);
     }
@@ -563,6 +605,9 @@ void bs_play_setup(const bs_image_info *img, void *blood, bool builtin_hooks,
         V.events_live = call_patch("event_coalesce", 0x971154, EVENT_SITES,
                                    COUNT_OF(EVENT_SITES), (void *)poll_detour,
                                    &poll_orig);
+    if (V.gov_live && V.share_min > 0 &&
+        verified(PUMP_FLAG_SITES, COUNT_OF(PUMP_FLAG_SITES)))
+        V.pump_flag = (const uint8_t *)img->base + PUMP_FLAG_OFFSET;
     if (V.gov_live && (V.deadline_live || V.share_min > 0)) {
         bs_tick_enter_hook = tick_enter;
         bs_tick_exit_hook = tick_exit;
@@ -626,9 +671,12 @@ void bs_play_log_stats(const char *why) {
             (unsigned long long)V.idle_mp, (unsigned long long)V.no_tick);
     if (V.handle)
         say("governor(%s) deadline_cuts=%llu ticks_per_frame_avg=%.2f true_n1_frames=%llu "
-            "sim_share_frames=%llu", why, (unsigned long long)V.deadline_cuts,
+            "sim_share_frames=%llu share_gate_yes=%llu share_gate_blocked=%llu "
+            "tail_ms=%.2f", why, (unsigned long long)V.deadline_cuts,
             V.warp_frames ? (double)V.warp_ticks / (double)V.warp_frames : 0.0,
-            (unsigned long long)V.n1_frames, (unsigned long long)V.share_frames);
+            (unsigned long long)V.n1_frames, (unsigned long long)V.share_frames,
+            (unsigned long long)V.share_yes, (unsigned long long)V.share_blocked,
+            (double)V.tail_ema * 1e3 / (double)V.cnt_hz);
     if (V.limiter_live || V.save_wait_live)
         say("idle_sleep(%s) skipped=%llu passed=%llu save_wait_sleeps=%llu "
             "save_wait_ms=%.1f", why, (unsigned long long)V.sleep_skipped,

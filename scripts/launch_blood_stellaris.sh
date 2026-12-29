@@ -25,6 +25,10 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                                  [--damage-memo|--damage-memo-shadow]
                                  [--deadline-cut|--no-deadline-cut]
                                  [--sim-share F] [--prefer fps|speed]
+                                 [--play60-max] [--particle-cap N] [--trail-thin K]
+                                 [--half-rate-fx] [--mesh-batch] [--mesh-instance]
+                                 [--mesh-lod-px F] [--mesh-lod-ratio F]
+                                 [--mesh-lod-max-r F] [--no-target-memo]
                                  [-- game args...]
   --vanilla   no injection at all
   --probe     hook and count, every call passes through (default)
@@ -57,9 +61,20 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
   --play60         --active --hz 60 --target-fps 60 --coalesce-events --no-vsync
                    --phase2 --gl-orphan --no-target-copy --cursor-dedup
                    --gl-single-data --mesh-sort --no-idle-sleep
-                   --chunk-opt --country-pair-memo --damage-memo --deadline-cut
-                   and BS_GL_ORPHAN_ALL=1
+                   --chunk-opt --target-memo --country-pair-memo --damage-memo
+                   --deadline-cut and BS_GL_ORPHAN_ALL=1
                    A BS_* variable set to 0 still wins, e.g. BS_GL_ORPHAN=0
+  --play60-max     --play60 --mesh-lod --mesh-batch --particle-cap 120
+                   --trail-thin 4 --half-rate-fx --sim-share 0.30: most FPS in
+                   big battles, fewer effects and small ships
+  --particle-cap N after N particle batches in a frame, add no more emitters
+                   (0 = off; BS_PARTICLE_CAP)
+  --trail-thin K   with over 100 trails, draw 1 in K (0 = off; BS_TRAIL_THIN)
+  --half-rate-fx   over 16 ms per frame, simulate particles every other frame
+                   with the full time step (BS_HALF_RATE_FX=1)
+  --mesh-batch / --mesh-instance  BS_MESH_BATCH=1 / BS_MESH_INSTANCE=1
+  --mesh-lod-px F / --mesh-lod-ratio F / --mesh-lod-max-r F
+                   BS_MESH_LOD_PX / _RATIO / _MAX_R
   --gl-orphan      orphan the trail/particle vertex buffers before each upload
                    (BS_GL_ORPHAN=1; BS_GL_ORPHAN_ALL=1 adds small VBs)
   --gl-vbo-ring    rotate 16 buffers per trail/particle VB (BS_GL_VBO_RING=1)
@@ -84,7 +99,7 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
   --chunk-opt      ship-update jobs of 16 ships instead of ~450 (BS_CHUNK_OPT=1;
               --ship-chunk N / BS_SHIP_CHUNK)
   --target-memo    per-tick target-data memo, fill runs serially
-              (BS_TARGET_MEMO=1); opt-in until shadow runs show 0 mismatches
+              (BS_TARGET_MEMO=1; in --play60, --no-target-memo leaves it out)
   --target-memo-shadow  compare the memo with the original, change nothing
               (BS_TARGET_MEMO_SHADOW=1; wins over --target-memo)
   --country-pair-memo  per-tick country-pair flags (BS_COUNTRY_PAIR_MEMO=1)
@@ -95,7 +110,7 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
   --sim-share F    let heavy ticks draw frames, sim share at least F, 0-0.9
               (BS_SIM_SHARE_MIN; default 0 = off)
   --prefer P       fps: 1/target budget (default); speed: 4/3 of it (BS_PREFER)
-  --no-chunk-opt / --no-country-pair-memo / --no-deadline-cut
+  --no-chunk-opt / --no-country-pair-memo / --no-deadline-cut / --no-target-memo
                    leave that patch out, also from --play60
   --threads N      pass threads=N to the game (job worker count, 1-64)
   (none of the patches work with --vanilla)
@@ -118,6 +133,11 @@ chunk="${BS_CHUNK_OPT:-0}" schunk="${BS_SHIP_CHUNK:-16}" tmemo="${BS_TARGET_MEMO
 tshadow="${BS_TARGET_MEMO_SHADOW:-0}" pmemo="${BS_COUNTRY_PAIR_MEMO:-0}" dmemo="${BS_DAMAGE_MEMO:-0}"
 dshadow="${BS_DAMAGE_MEMO_SHADOW:-0}" deadline="${BS_DEADLINE_CUT:-0}" share="${BS_SIM_SHARE_MIN:-0}"
 prefer="${BS_PREFER:-fps}" no_chunk=0 no_pmemo=0 no_deadline=0
+mbatch="${BS_MESH_BATCH:-0}" minst="${BS_MESH_INSTANCE:-0}"
+pcap="${BS_PARTICLE_CAP:-0}" tthin="${BS_TRAIL_THIN:-0}" halffx="${BS_HALF_RATE_FX:-0}"
+lodpx="${BS_MESH_LOD_PX:-}" lodratio="${BS_MESH_LOD_RATIO:-}" lodmaxr="${BS_MESH_LOD_MAX_R:-}"
+# Explicit flags, applied after the loop so that a later preset cannot undo them.
+o_pcap="" o_tthin="" o_share="" no_tmemo=0
 threads="" no_orphan=0 keep_copy=0 no_cursor=0 no_msort=0 no_single=0 keep_sleep=0
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -158,7 +178,22 @@ while [ $# -gt 0 ]; do
         --warp-max) [ $# -ge 2 ] || { usage >&2; exit 2; }; wmax="$2"; shift ;;
         --coalesce-events) coalesce=1 ;;
         --no-vsync) novsync=1 ;;
-        --play60) mode=active turbo=0 hz=60 target=60
+        --particle-cap) [ $# -ge 2 ] || { usage >&2; exit 2; }; o_pcap="$2"; shift ;;
+        --trail-thin) [ $# -ge 2 ] || { usage >&2; exit 2; }; o_tthin="$2"; shift ;;
+        --half-rate-fx) halffx=1 ;;
+        --mesh-batch) mbatch=1 ;;
+        --mesh-instance) minst=1 ;;
+        --mesh-lod-px) [ $# -ge 2 ] || { usage >&2; exit 2; }; lodpx="$2"; shift ;;
+        --mesh-lod-ratio) [ $# -ge 2 ] || { usage >&2; exit 2; }; lodratio="$2"; shift ;;
+        --mesh-lod-max-r) [ $# -ge 2 ] || { usage >&2; exit 2; }; lodmaxr="$2"; shift ;;
+        --no-target-memo) no_tmemo=1 ;;
+        --play60|--play60-max)
+                  if [ "$1" = --play60-max ]; then
+                      mlod="${BS_MESH_LOD:-1}" mbatch="${BS_MESH_BATCH:-1}"
+                      pcap="${BS_PARTICLE_CAP:-120}" tthin="${BS_TRAIL_THIN:-4}"
+                      halffx="${BS_HALF_RATE_FX:-1}" share="${BS_SIM_SHARE_MIN:-0.30}"
+                  fi
+                  mode=active turbo=0 hz=60 target=60
                   coalesce="${BS_COALESCE_EVENTS:-1}" novsync="${BS_NO_VSYNC:-1}"
                   worker="${BS_WORKER_OPT:-1}" math="${BS_FAST_MATH:-1}"
                   prefetch="${BS_PREFETCH:-1}" opinion="${BS_OPINION_CACHE:-1}"
@@ -167,7 +202,8 @@ while [ $# -gt 0 ]; do
                   orphan_all="${BS_GL_ORPHAN_ALL:-1}" single="${BS_GL_SINGLE_DATA:-1}"
                   msort="${BS_MESH_SORT:-1}" nosleep="${BS_NO_IDLE_SLEEP:-1}"
                   chunk="${BS_CHUNK_OPT:-1}" pmemo="${BS_COUNTRY_PAIR_MEMO:-1}"
-                  dmemo="${BS_DAMAGE_MEMO:-1}" deadline="${BS_DEADLINE_CUT:-1}" ;;
+                  dmemo="${BS_DAMAGE_MEMO:-1}" deadline="${BS_DEADLINE_CUT:-1}"
+                  tmemo="${BS_TARGET_MEMO:-1}" ;;
         --chunk-opt) chunk=1 ;;
         --no-chunk-opt) no_chunk=1 ;;
         --ship-chunk) [ $# -ge 2 ] || { usage >&2; exit 2; }; schunk="$2"; shift ;;
@@ -179,7 +215,7 @@ while [ $# -gt 0 ]; do
         --damage-memo-shadow) dshadow=1 ;;
         --deadline-cut) deadline=1 ;;
         --no-deadline-cut) no_deadline=1 ;;
-        --sim-share) [ $# -ge 2 ] || { usage >&2; exit 2; }; share="$2"; shift ;;
+        --sim-share) [ $# -ge 2 ] || { usage >&2; exit 2; }; o_share="$2"; shift ;;
         --prefer) [ $# -ge 2 ] || { usage >&2; exit 2; }; prefer="$2"; shift ;;
         --auto-cmd) [ $# -ge 2 ] || { usage >&2; exit 2; }; auto="$2"; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -197,6 +233,14 @@ done
 [ "$no_chunk" = 0 ] || chunk=0
 [ "$no_pmemo" = 0 ] || pmemo=0
 [ "$no_deadline" = 0 ] || deadline=0
+[ "$no_tmemo" = 0 ] || tmemo=0
+pcap="${o_pcap:-$pcap}" tthin="${o_tthin:-$tthin}" share="${o_share:-$share}"
+[[ "$pcap" =~ ^[0-9]{1,6}$ ]] || { echo "--particle-cap must be a count (0 = off)" >&2; exit 2; }
+[[ "$tthin" =~ ^[0-9]{1,4}$ ]] || { echo "--trail-thin must be 0-1000" >&2; exit 2; }
+for f in "$lodpx" "$lodratio" "$lodmaxr"; do
+    [ -z "$f" ] || [[ "$f" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]] ||
+        { echo "--mesh-lod-px/-ratio/-max-r must be numbers" >&2; exit 2; }
+done
 [[ "$schunk" =~ ^[0-9]{1,5}$ ]] && ((10#$schunk >= 1)) ||
     { echo "--ship-chunk must be 1-99999" >&2; exit 2; }
 [[ "$share" =~ ^(0|0?\.[0-9]+)$ ]] && awk -v s="$share" 'BEGIN { exit !(s <= 0.9) }' ||
@@ -242,7 +286,7 @@ args=(-gdpr-compliant "$@")
 
 if [ "$mode" = vanilla ]; then
     [ -z "$auto" ] || { echo "--auto-cmd/BS_AUTO_CMD needs the shim; use --probe" >&2; exit 2; }
-    case "$worker$math$prefetch$opinion$novsync$coalesce$orphan$ring$nocopy$cursor$lod$orphan_all$single$glmt$msort$mlod$census$nosleep$chunk$tmemo$tshadow$pmemo$dmemo$dshadow$deadline${share#0}${target#0}" in
+    case "$worker$math$prefetch$opinion$novsync$coalesce$orphan$ring$nocopy$cursor$lod$orphan_all$single$glmt$msort$mlod$census$nosleep$chunk$tmemo$tshadow$pmemo$dmemo$dshadow$deadline$mbatch$minst$halffx${pcap#0}${tthin#0}${share#0}${target#0}" in
         *[1-9]*) echo "performance patches need the shim; use --probe or --turbo" >&2; exit 2 ;;
     esac
     unset DYLD_INSERT_LIBRARIES
@@ -263,6 +307,11 @@ export BS_GL_ORPHAN="$orphan" BS_GL_VBO_RING="$ring" BS_NO_TARGET_COPY="$nocopy"
 export BS_CURSOR_DEDUP="$cursor" BS_ADAPTIVE_LOD="$lod"
 export BS_GL_ORPHAN_ALL="$orphan_all" BS_GL_SINGLE_DATA="$single" BS_GL_MT="$glmt"
 export BS_MESH_SORT="$msort" BS_MESH_LOD="$mlod" BS_MESH_CENSUS="$census" BS_NO_IDLE_SLEEP="$nosleep"
+export BS_MESH_BATCH="$mbatch" BS_MESH_INSTANCE="$minst"
+export BS_PARTICLE_CAP="$pcap" BS_TRAIL_THIN="$tthin" BS_HALF_RATE_FX="$halffx"
+[ -z "$lodpx" ] || export BS_MESH_LOD_PX="$lodpx"
+[ -z "$lodratio" ] || export BS_MESH_LOD_RATIO="$lodratio"
+[ -z "$lodmaxr" ] || export BS_MESH_LOD_MAX_R="$lodmaxr"
 export BS_CHUNK_OPT="$chunk" BS_SHIP_CHUNK="$schunk" BS_COUNTRY_PAIR_MEMO="$pmemo"
 export BS_TARGET_MEMO="$tmemo" BS_TARGET_MEMO_SHADOW="$tshadow"
 export BS_DAMAGE_MEMO="$dmemo" BS_DAMAGE_MEMO_SHADOW="$dshadow"

@@ -25,6 +25,10 @@ usage: auto_bench.sh [--save TITLE] [--mode probe|active|turbo] [--hz N]
                      [--damage-memo|--damage-memo-shadow]
                      [--deadline-cut|--no-deadline-cut]
                      [--sim-share F] [--prefer fps|speed]
+                     [--play60-max] [--particle-cap N] [--trail-thin K]
+                     [--half-rate-fx] [--mesh-batch] [--mesh-instance]
+                     [--mesh-lod-px F] [--mesh-lod-ratio F] [--mesh-lod-max-r F]
+                     [--no-target-memo]
   --save PATH      save to load, relative to the user dir (.sav optional)
   --mode M         probe (vanilla behaviour, default) | active | turbo
   --hz N           mid-tick render rate (launcher default if omitted)
@@ -57,9 +61,11 @@ while [ $# -gt 0 ]; do
         --no-gl-single-data|--gl-mt|--no-idle-sleep|--allow-idle-sleep|\
         --chunk-opt|--no-chunk-opt|--target-memo|--target-memo-shadow|\
         --country-pair-memo|--no-country-pair-memo|--damage-memo|--damage-memo-shadow|\
-        --deadline-cut|--no-deadline-cut)
+        --deadline-cut|--no-deadline-cut|--play60-max|--half-rate-fx|--mesh-batch|\
+        --mesh-instance|--no-target-memo)
             extra+=("$1") ;;
-        --target-fps|--warp-min|--warp-max|--threads|--ship-chunk|--sim-share|--prefer)
+        --target-fps|--warp-min|--warp-max|--threads|--ship-chunk|--sim-share|--prefer|\
+        --particle-cap|--trail-thin|--mesh-lod-px|--mesh-lod-ratio|--mesh-lod-max-r)
             [ $# -ge 2 ] || { usage >&2; exit 2; }
             extra+=("$1" "$2")
             shift ;;
@@ -84,7 +90,7 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
-case " ${extra[*]:-} " in *" --play60 "*) mode=active ;; esac   # the preset sets it
+case " ${extra[*]:-} " in *" --play60 "*|*" --play60-max "*) mode=active ;; esac   # the preset sets it
 case "$mode" in probe|active|turbo) ;; *) echo "--mode must be probe, active or turbo" >&2; exit 2 ;; esac
 [[ "$limit" =~ ^[0-9]+$ ]] || { echo "--timeout must be seconds" >&2; exit 2; }
 [[ "$wait_secs" =~ ^[0-9]+$ ]] || { echo "--wait must be seconds" >&2; exit 2; }
@@ -247,5 +253,5 @@ fi
 echo "--- counters when the command fired"
 new_log | grep -E 'stats\(auto_cmd\)' | sed 's/^.*] /  /' || true
 echo "--- counters at exit"
-new_log | grep -E '(stats|fps|warp|gl_opt|cursor|mesh_opt|idle_sleep|chunk_opt|target_memo|country_pair_memo|damage_memo|governor)\(exit\)|gl_mt\(init\)' | sed 's/^.*] /  /' ||
+new_log | grep -E '(stats|fps|warp|gl_opt|cursor|mesh_opt|idle_sleep|chunk_opt|target_memo|country_pair_memo|damage_memo|governor|particle_cap|trail_thin|half_rate_fx)\(exit\)|gl_mt\(init\)' | sed 's/^.*] /  /' ||
     { echo "  (no exit stats; last periodic:)"; new_log | grep 'stats(periodic)' | tail -n 5; }

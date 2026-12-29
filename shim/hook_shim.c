@@ -23,7 +23,7 @@
  *                    FPS meter and 60 FPS governor, see play.h
  *   BS_WORKER_OPT, BS_FAST_MATH, BS_PREFETCH, BS_OPINION_CACHE
  *                    opt-in performance patches, see perf.h
- *   BS_GL_ORPHAN, BS_CURSOR_DEDUP, BS_ADAPTIVE_LOD, ...
+ *   BS_GL_ORPHAN, BS_CURSOR_DEDUP, BS_ADAPTIVE_LOD, BS_PARTICLE_CAP, ...
  *                    opt-in render patches, see gl_opt.h
  *   BS_MESH_SORT, BS_MESH_LOD, BS_MESH_CENSUS, ...
  *                    opaque mesh queue, see mesh_opt.h
@@ -503,9 +503,12 @@ static bool gate_detour(void *idler, double slack_sec) {
     if (__builtin_expect(bs_share_active, 0)) {
         /* A heavy tick under sim share: the governor paces the pump, not Blood. */
         maybe_terminate();
-        const bool due = bs_play_share_gate();
-        if (due) count(&gate_slot->passed);
-        return due;
+        if (!bs_play_share_gate()) {
+            g_gate_fast_skips++;
+            return false;
+        }
+        count(&gate_slot->passed);
+        return true;
     }
     if (__builtin_expect(ticks_now() < g_gate_next_ticks, 1)) {
         g_gate_fast_skips++;

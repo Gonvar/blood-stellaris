@@ -10,7 +10,7 @@ PERF    := perf_kernels.c battle_opt.c perf_thunks.S
 
 all: $(DYLIB)
 
-$(DYLIB): arm64_hook.c hook_shim.c thunk.S $(PERF) $(PLAY) $(MESH) arm64_hook.h perf.h play.h fps_meter.h gl_opt.h mesh_opt.h
+$(DYLIB): arm64_hook.c hook_shim.c thunk.S $(PERF) $(PLAY) $(MESH) arm64_hook.h perf.h play.h fps_meter.h gl_opt.h mesh_opt.h mesh_batch_impl.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) -dynamiclib -install_name @rpath/$(notdir $@) \
 	    -o $@ arm64_hook.c hook_shim.c thunk.S $(PERF) $(PLAY) $(MESH) $(LIBS)
@@ -24,7 +24,7 @@ test_perf: test_perf.c $(PERF) arm64_hook.c arm64_hook.h perf.h
 test_play: test_play.c $(PLAY) $(PERF) arm64_hook.c arm64_hook.h perf.h play.h fps_meter.h gl_opt.h
 	$(CC) $(CFLAGS) -o $@ test_play.c $(PLAY) $(PERF) arm64_hook.c $(LIBS)
 
-test_mesh: test_mesh.c $(MESH) arm64_hook.c arm64_hook.h mesh_opt.h
+test_mesh: test_mesh.c $(MESH) arm64_hook.c arm64_hook.h mesh_opt.h mesh_batch_impl.h
 	$(CC) $(CFLAGS) -o $@ test_mesh.c $(MESH) arm64_hook.c
 
 test_target: test_target.c test_funcs.S

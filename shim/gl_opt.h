@@ -12,6 +12,12 @@
  *   BS_CURSOR_DEDUP   1 = drop repeated -[NSCursor set] within
  *                     BS_CURSOR_WINDOW_MS (default 1000)
  *   BS_ADAPTIVE_LOD   1 = turn trails, then particles, off while p90 > 18 ms
+ *   BS_PARTICLE_CAP   N = once N particle batches are drawn in a frame, append
+ *                     no more emitters (0 = off; changes visuals)
+ *   BS_TRAIL_THIN     K = with more than 100 trails, draw 1 in K (0 = off;
+ *                     changes visuals)
+ *   BS_HALF_RATE_FX   1 = over 16 ms per frame, simulate particles every other
+ *                     frame with the accumulated time step
  */
 #ifndef BS_GL_OPT_H
 #define BS_GL_OPT_H
@@ -56,6 +62,30 @@ void bs_gl_get_stats(bs_gl_stats *out);
 /* Swizzle -[NSCursor set]; false if the class is not there. */
 bool bs_cursor_install(void);
 void bs_cursor_counts(uint64_t *passed, uint64_t *deduped);
+
+/* ---- particle cap, trail thinning, half-rate particle simulation --------- */
+
+typedef void (*bs_append_fn)(const void *records, int count);
+typedef void (*bs_flush_fn)(void *ctx, void *a, void *b);
+typedef void (*bs_trail_fn)(void *trail, void *camera);
+typedef void (*bs_update_fn)(void *system, const void *eye, const void *dir, double dt);
+extern bs_append_fn bs_gl_append_orig;
+extern bs_flush_fn bs_gl_flush_orig;
+extern bs_trail_fn bs_gl_trail_orig;
+extern bs_update_fn bs_gl_update_orig;
+void bs_particle_append(const void *records, int count);
+void bs_particle_flush(void *ctx, void *a, void *b);
+void bs_trail_draw(void *trail, void *camera);
+void bs_particle_update(void *system, const void *eye, const void *dir, double dt);
+/* `base` stands in for the game image (particle bucket globals). */
+void bs_fx_config(const uint8_t *base, uint32_t cap, uint32_t trail_k, bool half_rate);
+/* A frame was presented `ms` after the one before. */
+void bs_fx_frame(double ms);
+typedef struct {
+    uint64_t batches_drawn, emitters_kept, emitters_dropped, trails_drawn,
+        trails_thinned, updates_skipped, updates_run;
+} bs_fx_stats;
+void bs_fx_get_stats(bs_fx_stats *out);
 
 void bs_lod_start(uint8_t *trails, uint8_t *particles);
 /* One decision per second of p90 frame time; returns the level 0..2. */

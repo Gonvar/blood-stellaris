@@ -1,5 +1,5 @@
 /*
- * Phase 4A: census, grouping and sub-pixel LOD for the opaque layer-1 mesh
+ * Phase 4A/5A: census, grouping, sub-mesh-first drawing and small-part LOD for the opaque layer-1 mesh
  * queue of Stellaris v4.6.2 arm64.
  *
  * The queue (base+0x35c68a0) is read by the consumer +0x2559380 and only by it
@@ -9,12 +9,18 @@
  * Env:
  *   BS_MESH_CENSUS    1 = count only (the queue is left alone)
  *   BS_MESH_SORT      1 = group records by (resource, level, object flag byte)
- *   BS_MESH_LOD       1 = drop records under BS_MESH_LOD_PX when more than
- *                     BS_MESH_LOD_MIN are queued
- *   BS_MESH_LOD_PX    projected bounding-sphere diameter in pixels (2.5)
+ *   BS_MESH_BATCH     1 = draw rigid groups sub-mesh first (B2); also
+ *                     BS_MESH_SUBMESH_SORT=1
+ *   BS_MESH_BATCH_MIN smallest group drawn sub-mesh first (4)
+ *   BS_MESH_LOD       1 = drop small records when more than BS_MESH_LOD_MIN
+ *                     are queued
+ *   BS_MESH_LOD_RATIO bounding radius / camera distance to drop below (0.0018)
+ *   BS_MESH_LOD_PX    if set, use a projected diameter in pixels instead
  *   BS_MESH_LOD_MIN   queue size above which LOD acts (500)
  *   BS_MESH_LOD_MAX_R never drop objects with a larger world radius (0 = off)
- *   BS_MESH_MAX_DRAWS keep only the N largest records on screen (0 = off; A/B)
+ *   BS_MESH_HEIGHT    viewport height for pixel sizes (0 = ask GL)
+ *   BS_MESH_MAX_DRAWS keep only the N largest records on screen, or N spread
+ *                     evenly if the camera is unusable (0 = off; A/B)
  */
 #ifndef BS_MESH_OPT_H
 #define BS_MESH_OPT_H
@@ -51,12 +57,12 @@ typedef struct {
 _Static_assert(sizeof(bs_mesh_queue) == 0x18, "queue layout");
 
 typedef struct {
-    bool sort, lod, census;
-    float lod_px, lod_max_r;
-    uint32_t lod_min, max_draws;
-    /* An object's bounds are trusted only if its vtable lies in
-     * [image_lo, image_hi) and uses these two methods. */
-    uintptr_t image_lo, image_hi, sphere_fn, queue_fn;
+    bool sort, lod, census, batch;
+    float lod_px, lod_ratio, lod_max_r, height;   /* lod_ratio > 0 wins over lod_px */
+    uint32_t lod_min, max_draws, batch_min;
+    /* An object is trusted only if its vtable lies in [image_lo, image_hi) and
+     * has these methods in slots 0x60, 0x68 and 0x78. */
+    uintptr_t image_lo, image_hi, sphere_fn, bounds_fn, queue_fn;
 } bs_mesh_cfg;
 
 typedef uint64_t (*bs_mesh_render_fn)(void *gfx, const void *camera, uint64_t layer,
@@ -69,7 +75,7 @@ uint64_t bs_mesh_run(bs_mesh_queue *q, bs_mesh_render_fn orig, void *gfx,
 typedef struct {
     uint64_t frames, total_recs, max_recs, distinct_res, groups, grouped_frames,
         lod_culled, capped, unknown, cam_rejected, overflow, runs_in, runs_out,
-        anomalies;
+        anomalies, b2_frames, b2_calls, b2_draws, b2_runs, b2_recs, fallback_recs;
 } bs_mesh_stats;
 void bs_mesh_get_stats(bs_mesh_stats *out);
 void bs_mesh_reset_stats(void);

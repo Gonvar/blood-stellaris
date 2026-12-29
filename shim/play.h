@@ -51,19 +51,24 @@ void bs_play_shutdown(void);
 
 /* True inside a tick whose mid-tick pump the governor opened (main thread). */
 extern bool bs_share_active;
-/* The redraw gate's answer while bs_share_active. */
+/* The redraw gate's answer while bs_share_active; at most one yes per frame
+ * budget, and none sooner than the share interval after a present. */
 bool bs_play_share_gate(void);
 
 /* ---- deadline governor, exposed for the unit tests ----------------------- */
 
-/* Is tick `index` the frame's last? Times in cntvct units. */
+/* Is tick `index` the frame's last? Times in cntvct units; `tail` is what
+ * follows the batch up to the present. */
 bool bs_deadline_last(uint32_t index, uint32_t max_n, uint64_t elapsed, uint64_t tick_ema,
-                      uint64_t render_ema, uint64_t budget);
+                      uint64_t tail, uint64_t budget);
 uint64_t bs_share_interval(uint64_t budget, uint64_t render_ema, double share);
 /* After bs_gov_start: switch both features on with fixed estimates. */
 void bs_play_test_deadline(uint32_t max_n, double share, uint64_t tick_ema,
                            uint64_t render_ema);
 uint32_t bs_tick_is_last(uint32_t index);
+void bs_play_test_turn_end(uint64_t now);       /* a warp batch just ended */
+void bs_play_test_present(uint64_t now);        /* a frame was swapped */
+void bs_play_test_pump_flag(const uint8_t *flag);
 
 /* ---- idle sleep, exposed for the unit tests ------------------------------ */
 

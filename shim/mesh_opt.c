@@ -4,13 +4,20 @@
  *
  *   record   +0 int32 level, +8 object*, +0x10 float[16] world matrix
  *   object   +0x60 resource*, +0x70 animation*, +0x78 pass flag byte
- *   resource +0x80 float[3] bounding sphere centre, +0x8c radius, as used by
- *            the virtual GetBoundingSphere +0x2558710 (vtable slot 0x60);
- *            slot 0x78 of the same vtable is the queue producer +0x25588e4
- *   camera   +0x80 float[16] view-projection, +0x180 float[3] position
- *            (+0x2533970 copies both into the shader constants)
- *   gfx      +0x94 float width, +0x98 float height (+0x2533b34)
+ *   object vtable (+0x356a428): slot 0x60 +0x2558710 computes the world sphere,
+ *            slot 0x68 +0x25587ec returns it (cached at object+0x7c) as
+ *            {cx,cy,cz,r} and is what the game's own culling calls
+ *            (+0x256c1e8); slot 0x78 is the queue producer +0x25588e4
+ *   camera   +0x40 float[16] projection (so +0x54 = cot(fovy/2), +0x271b3f4),
+ *            +0x80 float[16] view-projection, +0x180 float[3] position
+ *
+ * Phase 4A measured nothing (r=0.00, empty px_hist) because it required
+ * gfx+0x98 to be the viewport height before trusting the camera, and the only
+ * store to that field (+0x2533b34) has no caller. The height now comes from the
+ * GL viewport, and LOD and the draw cap use radius / distance, which needs only
+ * the camera position.
  */
+#include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -25,26 +32,30 @@
 #define CONSUMER_OFFSET 0x2559380ull
 #define QUEUE_OFFSET 0x35c68a0ull          /* opaque, layer 1 */
 #define SPHERE_OFFSET 0x2558710ull
+#define BOUNDS_OFFSET 0x25587ecull
 #define PRODUCER_OFFSET 0x25588e4ull
 
 #define OBJ_RESOURCE 0x60
 #define OBJ_ANIM 0x70
 #define OBJ_FLAGS 0x78
-#define RES_SPHERE 0x80
 #define VT_SPHERE 0x60
+#define VT_BOUNDS 0x68
 #define VT_QUEUE 0x78
+#define CAM_PROJ_Y 0x54
 #define CAM_VIEWPROJ 0x80
 #define CAM_POS 0x180
 #define GFX_HEIGHT 0x98
+#define DEFAULT_HEIGHT 1080.0f
+#define GL_VIEWPORT_ENUM 0x0BA2
 
 #define SORT_MIN 32
-#define ANIM_MARGIN 1.5f        /* the bind-pose sphere of an animated model */
 #define SLOTS 32768             /* 2 * BS_MESH_MAX_RECS */
 #define TOP_SLOTS 512
 #define PX_BINS 6
 #define PX_UNKNOWN INFINITY
 
 static const float PX_EDGES[PX_BINS - 1] = { 1.0f, 2.5f, 5.0f, 10.0f, 25.0f };
+static const float RATIO_EDGES[PX_BINS - 1] = { 0.0005f, 0.001f, 0.0018f, 0.003f, 0.01f };
 
 static struct {
     bs_mesh_cfg cfg;
@@ -54,17 +65,18 @@ static struct {
     bool live, busy;
     bs_mesh_stats s;
     uint64_t prep_ticks, prep_max;
-    uint64_t px_hist[PX_BINS];
+    uint64_t px_hist[PX_BINS], ratio_hist[PX_BINS];
+    bool camera_logged;
 } M;
 
 /* All preallocated: nothing is allocated on the render path. */
 static struct { uintptr_t res; uint32_t key, stamp, id; } slots[SLOTS];
 static uint32_t stamp;
 static uint32_t gid_of[BS_MESH_MAX_RECS], group_n[BS_MESH_MAX_RECS];
-static float px_of[BS_MESH_MAX_RECS], radius_of[BS_MESH_MAX_RECS], px_tmp[BS_MESH_MAX_RECS];
+static float size_of[BS_MESH_MAX_RECS], radius_of[BS_MESH_MAX_RECS], size_tmp[BS_MESH_MAX_RECS];
 static uint8_t keep[BS_MESH_MAX_RECS];
 static bs_mesh_rec scratch[BS_MESH_MAX_RECS];
-static struct { uintptr_t res; uint64_t recs; float radius; } top[TOP_SLOTS];
+static struct { uintptr_t res; uint64_t recs; float radius; uint32_t subs; } top[TOP_SLOTS];
 
 static inline uint64_t cntvct(void) { return __builtin_arm_rsr64("cntvct_el0"); }
 
@@ -89,64 +101,104 @@ static inline uintptr_t ptr_at(uintptr_t a) {
     return p;
 }
 
-typedef struct { float vp[16], pos[3], height, proj; } camera;
+typedef struct {
+    float pos[3];
+    float px_per_ratio;             /* diameter in px = ratio * this; 0 = unknown */
+} camera;
 
-/* Refuses anything that does not look like a perspective view-projection with
- * the eye where +0x180 says it is. */
+static bool usable_height(float h) { return h >= 100.0f && h <= 10000.0f; }
+
+/* Viewport height: BS_MESH_HEIGHT, else the GL viewport of the draw that is
+ * about to happen, else gfx+0x98 if it holds one, else 1080. */
+static float viewport_height(const void *gfx, const char **source) {
+    static void (*get_integerv)(unsigned, int *);
+    static bool looked;
+    float h = M.cfg.height;
+    *source = "env";
+    if (usable_height(h)) return h;
+    if (!looked) {
+        looked = true;
+        *(void **)&get_integerv = dlsym(RTLD_DEFAULT, "glGetIntegerv");
+    }
+    if (get_integerv) {
+        int v[4] = { 0 };
+        get_integerv(GL_VIEWPORT_ENUM, v);
+        *source = "viewport";
+        if (usable_height((float)v[3])) return (float)v[3];
+    }
+    if (plausible((uintptr_t)gfx)) {
+        memcpy(&h, (const uint8_t *)gfx + GFX_HEIGHT, sizeof h);
+        *source = "gfx";
+        if (usable_height(h)) return h;
+    }
+    *source = "default";
+    return DEFAULT_HEIGHT;
+}
+
+/* One line with the raw camera values, so a live run can be checked. */
+static void log_camera(const uint8_t *cam, const void *gfx, const camera *c, float cot,
+                       float height, const char *source) {
+    float vp[16], g[2] = { 0 };
+    memcpy(vp, cam + CAM_VIEWPROJ, sizeof vp);
+    if (plausible((uintptr_t)gfx)) memcpy(g, (const uint8_t *)gfx + 0x94, sizeof g);
+    say("mesh_opt camera pos=(%.1f,%.1f,%.1f) cot=%.3f height=%.0f(%s) vp_w=(%.3f,%.3f,"
+        "%.3f,%.1f) gfx+0x94=%g gfx+0x98=%g", c->pos[0], c->pos[1], c->pos[2], cot,
+        height, source, vp[3], vp[7], vp[11], vp[15], g[0], g[1]);
+}
+
+/* Only the position is required; a bad projection just disables pixel sizes. */
 static bool read_camera(const void *cam, const void *gfx, camera *c) {
-    if (!plausible((uintptr_t)cam) || !plausible((uintptr_t)gfx)) return false;
-    memcpy(c->vp, (const uint8_t *)cam + CAM_VIEWPROJ, sizeof c->vp);
-    memcpy(c->pos, (const uint8_t *)cam + CAM_POS, sizeof c->pos);
-    memcpy(&c->height, (const uint8_t *)gfx + GFX_HEIGHT, sizeof c->height);
-    const float *m = c->vp;
-    const float forward = sqrtf(m[3] * m[3] + m[7] * m[7] + m[11] * m[11]);
-    c->proj = sqrtf(m[1] * m[1] + m[5] * m[5] + m[9] * m[9]);
-    const float eye_w = m[3] * c->pos[0] + m[7] * c->pos[1] + m[11] * c->pos[2] + m[15];
-    const float dist = fabsf(c->pos[0]) + fabsf(c->pos[1]) + fabsf(c->pos[2]);
-    return forward > 0.99f && forward < 1.01f && c->proj > 0.2f && c->proj < 50.0f &&
-           fabsf(eye_w) <= 1.0f + 0.01f * dist && c->height >= 100.0f &&
-           c->height <= 10000.0f;
-}
-
-static float column_sq(const float *col) {
-    return col[0] * col[0] + col[1] * col[1] + col[2] * col[2];
-}
-
-/* The engine's own world bounding sphere. False = unknown object: keep it. */
-static bool world_sphere(const bs_mesh_rec *r, float centre[3], float *radius) {
-    const uintptr_t obj = (uintptr_t)r->object;
-    if (!plausible(obj)) return false;
-    const uintptr_t vt = ptr_at(obj);
-    if (!plausible(vt) || vt < M.cfg.image_lo || vt + VT_QUEUE + 8 > M.cfg.image_hi ||
-        ptr_at(vt + VT_SPHERE) != M.cfg.sphere_fn || ptr_at(vt + VT_QUEUE) != M.cfg.queue_fn)
-        return false;
-    const uintptr_t res = ptr_at(obj + OBJ_RESOURCE);
-    if (!plausible(res)) return false;
-    float s[4];
-    memcpy(s, (const void *)(res + RES_SPHERE), sizeof s);
-    const float *m = r->m;
-    const float scale = sqrtf(fmaxf(column_sq(m), fmaxf(column_sq(m + 4), column_sq(m + 8))));
-    float rad = s[3] * scale;
-    if (ptr_at(obj + OBJ_ANIM)) rad *= ANIM_MARGIN;
+    if (!plausible((uintptr_t)cam)) return false;
+    const uint8_t *p = cam;
+    memcpy(c->pos, p + CAM_POS, sizeof c->pos);
     for (int i = 0; i < 3; i++)
-        centre[i] = m[i] * s[0] + m[4 + i] * s[1] + m[8 + i] * s[2] + m[12 + i];
-    if (!(s[3] > 0.0f) || !(rad > 0.0f) || !(rad < 1e7f) ||
-        !isfinite(centre[0] + centre[1] + centre[2]))
-        return false;
-    *radius = rad;
+        if (!(fabsf(c->pos[i]) < 1e8f)) return false;
+    float cot;
+    memcpy(&cot, p + CAM_PROJ_Y, sizeof cot);
+    cot = fabsf(cot);
+    const char *source;
+    const float height = viewport_height(gfx, &source);
+    c->px_per_ratio = cot > 0.2f && cot < 50.0f ? cot * height : 0.0f;
+    if (!M.camera_logged) {
+        M.camera_logged = true;
+        log_camera(p, gfx, c, cot, height, source);
+    }
     return true;
 }
 
-/* Projected diameter in pixels; unknown and near-plane objects are "huge". */
-static float projected_px(const camera *c, const bs_mesh_rec *r, float *radius) {
-    float p[3], rad;
-    *radius = 0.0f;
-    if (!world_sphere(r, p, &rad)) return PX_UNKNOWN;
-    *radius = rad;
-    const float *m = c->vp;
-    const float w = m[3] * p[0] + m[7] * p[1] + m[11] * p[2] + m[15];
-    if (!(w > rad)) return PX_UNKNOWN;
-    return rad * c->proj * c->height / w;
+/* An object of the one verified class. */
+static bool known_object(uintptr_t obj) {
+    if (!plausible(obj)) return false;
+    const uintptr_t vt = ptr_at(obj);
+    return plausible(vt) && vt >= M.cfg.image_lo && vt + VT_QUEUE + 8 <= M.cfg.image_hi &&
+           ptr_at(vt + VT_SPHERE) == M.cfg.sphere_fn &&
+           ptr_at(vt + VT_BOUNDS) == M.cfg.bounds_fn &&
+           ptr_at(vt + VT_QUEUE) == M.cfg.queue_fn;
+}
+
+/* The engine's own world bounding sphere. False = unknown object: keep it. */
+static bool world_sphere(const bs_mesh_rec *r, float s[4]) {
+    const uintptr_t obj = (uintptr_t)r->object;
+    if (!known_object(obj)) return false;
+    uint32_t (*bounds)(void *, float *, uint32_t);
+    const uintptr_t fn = ptr_at(ptr_at(obj) + VT_BOUNDS);
+    memcpy(&bounds, &fn, sizeof bounds);
+    s[0] = s[1] = s[2] = s[3] = 0.0f;
+    return (bounds(r->object, s, 0) & 1) && s[3] > 0.0f && s[3] < 1e7f &&
+           isfinite(s[0] + s[1] + s[2]);
+}
+
+/* radius / distance to the eye; unknown objects and the eye inside are "huge". */
+static float apparent_size(const camera *c, const float s[4]) {
+    const float x = s[0] - c->pos[0], y = s[1] - c->pos[1], z = s[2] - c->pos[2];
+    const float d = sqrtf(x * x + y * y + z * z);
+    return d > s[3] ? s[3] / d : PX_UNKNOWN;
+}
+
+static unsigned bin_of(float v, const float *edges) {
+    unsigned bin = 0;
+    while (bin < PX_BINS - 1 && v >= edges[bin]) bin++;
+    return bin;
 }
 
 /* Find or insert; true if the key is new in this frame. */
@@ -168,7 +220,7 @@ static bool slot_for(uintptr_t res, uint32_t key, uint32_t new_id, uint32_t *id)
     }
 }
 
-static void top_add(uintptr_t res, uint32_t n, float radius) {
+static void top_add(uintptr_t res, uint32_t n, float radius, uint32_t subs) {
     const uint32_t start = (uint32_t)((uint64_t)(res >> 3) * 0x9e3779b97f4a7c15ull >> 40);
     for (uint32_t k = 0; k < 16; k++) {
         const uint32_t i = (start + k) % TOP_SLOTS;
@@ -176,11 +228,12 @@ static void top_add(uintptr_t res, uint32_t n, float radius) {
         top[i].res = res;
         top[i].recs += n;
         if (radius > 0.0f) top[i].radius = radius;
+        if (subs) top[i].subs = subs;
         return;
     }
 }
 
-static int by_px_desc(const void *a, const void *b) {
+static int by_size_desc(const void *a, const void *b) {
     const float x = *(const float *)a, y = *(const float *)b;
     return x < y ? 1 : x > y ? -1 : 0;
 }
@@ -190,20 +243,34 @@ static uint32_t cap_draws(uint32_t n, uint32_t kept, uint32_t cap) {
     if (kept <= cap) return 0;
     uint32_t k = 0;
     for (uint32_t i = 0; i < n; i++)
-        if (keep[i]) px_tmp[k++] = px_of[i];
-    qsort(px_tmp, k, sizeof *px_tmp, by_px_desc);
-    const float edge = px_tmp[cap - 1];
+        if (keep[i]) size_tmp[k++] = size_of[i];
+    qsort(size_tmp, k, sizeof *size_tmp, by_size_desc);
+    const float edge = size_tmp[cap - 1];
     uint32_t room = 0;
-    for (uint32_t i = 0; i < cap; i++) room += px_tmp[i] == edge;
+    for (uint32_t i = 0; i < cap; i++) room += size_tmp[i] == edge;
     uint32_t dropped = 0;
     for (uint32_t i = 0; i < n; i++) {
-        if (!keep[i] || px_of[i] > edge) continue;
-        if (px_of[i] == edge && room) { room--; continue; }
+        if (!keep[i] || size_of[i] > edge) continue;
+        if (size_of[i] == edge && room) { room--; continue; }
         keep[i] = 0;
         dropped++;
     }
     return dropped;
 }
+
+/* No camera: keep `cap` records spread evenly over the queue. */
+static uint32_t cap_evenly(uint32_t n, uint32_t kept, uint32_t cap) {
+    if (kept <= cap) return 0;
+    uint64_t k = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!keep[i]) continue;
+        keep[i] = (k + 1) * cap / kept > k * cap / kept;
+        k++;
+    }
+    return kept - cap;
+}
+
+#include "mesh_batch_impl.h"
 
 /* Fill scratch[] from recs[0..n); returns the number of records to submit, or
  * -1 to leave the queue as it is. */
@@ -243,41 +310,51 @@ static int32_t prepare(const bs_mesh_rec *recs, uint32_t n, const void *cam,
     camera c;
     const bool lod = M.cfg.lod && n > M.cfg.lod_min;
     const bool capping = M.cfg.max_draws && n > M.cfg.max_draws;
-    bool measured = false;
-    if (M.cfg.census || lod || capping) {
-        measured = read_camera(cam, gfx, &c);
-        if (!measured) M.s.cam_rejected++;
-    }
+    const bool measuring = M.cfg.census || lod || capping;
+    bool have_camera = false;
     uint32_t kept = n;
-    if (measured) {
+    if (measuring) {
+        have_camera = read_camera(cam, gfx, &c);
+        if (!have_camera) M.s.cam_rejected++;
+        const bool by_ratio = M.cfg.lod_ratio > 0.0f;
         for (uint32_t i = 0; i < n; i++) {
-            px_of[i] = projected_px(&c, &recs[i], &radius_of[i]);
-            if (radius_of[i] == 0.0f) { M.s.unknown++; continue; }
-            unsigned bin = 0;
-            while (bin < PX_BINS - 1 && px_of[i] >= PX_EDGES[bin]) bin++;
-            M.px_hist[bin]++;
-            if (lod && px_of[i] < M.cfg.lod_px &&
-                !(M.cfg.lod_max_r > 0.0f && radius_of[i] > M.cfg.lod_max_r)) {
+            float s[4];
+            size_of[i] = PX_UNKNOWN;
+            radius_of[i] = 0.0f;
+            if (!world_sphere(&recs[i], s)) { M.s.unknown++; continue; }
+            radius_of[i] = s[3];
+            if (!have_camera) continue;
+            const float ratio = size_of[i] = apparent_size(&c, s);
+            const float px = c.px_per_ratio > 0.0f ? ratio * c.px_per_ratio : PX_UNKNOWN;
+            M.ratio_hist[bin_of(ratio, RATIO_EDGES)]++;
+            if (c.px_per_ratio > 0.0f) M.px_hist[bin_of(px, PX_EDGES)]++;
+            if (lod && (by_ratio ? ratio < M.cfg.lod_ratio : px < M.cfg.lod_px) &&
+                !(M.cfg.lod_max_r > 0.0f && s[3] > M.cfg.lod_max_r)) {
                 keep[i] = 0;
                 kept--;
                 M.s.lod_culled++;
             }
         }
         if (capping) {
-            const uint32_t d = cap_draws(n, kept, M.cfg.max_draws);
+            const uint32_t d = have_camera ? cap_draws(n, kept, M.cfg.max_draws)
+                                           : cap_evenly(n, kept, M.cfg.max_draws);
             kept -= d;
             M.s.capped += d;
         }
     }
-    for (uint32_t g = 0; g < groups; g++)
-        if (group_res[g])
-            top_add(group_res[g], group_n[g], measured ? radius_of[group_first[g]] : 0.0f);
+    for (uint32_t g = 0; g < groups; g++) {
+        if (!group_res[g]) continue;
+        uintptr_t geom;
+        uint32_t subs = 0;
+        if (measuring) record_geometry(&recs[group_first[g]], &geom, &subs);
+        top_add(group_res[g], group_n[g], measuring ? radius_of[group_first[g]] : 0.0f, subs);
+    }
 
     M.s.distinct_res += distinct;
     M.s.groups += groups;
     M.s.runs_in += runs_in;
 
-    const bool sort = M.cfg.sort && n >= SORT_MIN && runs_in > groups;
+    const bool sort = (M.cfg.sort || M.cfg.batch) && n >= SORT_MIN && runs_in > groups;
     if (!sort && kept == n) {
         M.s.runs_out += runs_in;
         return -1;
@@ -328,6 +405,14 @@ uint64_t bs_mesh_run(bs_mesh_queue *q, bs_mesh_render_fn orig, void *gfx,
     const uint64_t cost = cntvct() - t0;
     M.prep_ticks += cost;
     if (cost > M.prep_max) M.prep_max = cost;
+    if (M.cfg.batch) {
+        uint64_t ret = 0;
+        M.busy = true;
+        const bool drawn = batch_render(q, orig, gfx, cam, layer, m < 0 ? recs : scratch,
+                                        (uint32_t)(m < 0 ? n : m), &ret);
+        M.busy = false;
+        if (drawn) return ret;
+    }
     if (m < 0) return orig(gfx, cam, layer, w3, w4);
 
     M.busy = true;
@@ -349,6 +434,7 @@ void bs_mesh_reset_stats(void) {
     M.s = (bs_mesh_stats){ 0 };
     M.prep_ticks = M.prep_max = 0;
     memset(M.px_hist, 0, sizeof M.px_hist);
+    memset(M.ratio_hist, 0, sizeof M.ratio_hist);
     memset(top, 0, sizeof top);
 }
 
@@ -356,7 +442,7 @@ void bs_mesh_log_stats(const char *why) {
     if (!M.live) return;
     const bs_mesh_stats *s = &M.s;
     const double f = s->frames ? (double)s->frames : 1.0;
-    char tops[192] = "-";
+    char tops[320] = "-";
     size_t len = 0;
     bool used[TOP_SLOTS] = { false };
     for (int k = 0; k < 5; k++) {
@@ -366,9 +452,10 @@ void bs_mesh_log_stats(const char *why) {
                 best = i;
         if (best < 0) break;
         used[best] = true;
-        const int w = snprintf(tops + len, sizeof tops - len, "%s0x%lx:%llu:r=%.2f",
+        const int w = snprintf(tops + len, sizeof tops - len, "%s0x%lx:%llu:r=%.2f:sub=%u",
                                k ? "," : "", (unsigned long)top[best].res,
-                               (unsigned long long)top[best].recs, top[best].radius);
+                               (unsigned long long)top[best].recs, top[best].radius,
+                               top[best].subs);
         if (w < 0 || (size_t)w >= sizeof tops - len) break;
         len += (size_t)w;
     }
@@ -389,6 +476,17 @@ void bs_mesh_log_stats(const char *why) {
         (unsigned long long)M.px_hist[0], (unsigned long long)M.px_hist[1],
         (unsigned long long)M.px_hist[2], (unsigned long long)M.px_hist[3],
         (unsigned long long)M.px_hist[4], (unsigned long long)M.px_hist[5]);
+    say("mesh_opt(%s) ratio_hist <.0005=%llu <.001=%llu <.0018=%llu <.003=%llu <.01=%llu "
+        ">=.01=%llu", why, (unsigned long long)M.ratio_hist[0],
+        (unsigned long long)M.ratio_hist[1], (unsigned long long)M.ratio_hist[2],
+        (unsigned long long)M.ratio_hist[3], (unsigned long long)M.ratio_hist[4],
+        (unsigned long long)M.ratio_hist[5]);
+    if (M.cfg.batch)
+        say("mesh_batch(%s) b2_draws=%llu b2_calls=%llu b2_recs=%llu b2_runs=%llu "
+            "b2_frames=%llu fallback_recs=%llu b3=not_built", why,
+            (unsigned long long)s->b2_draws, (unsigned long long)s->b2_calls,
+            (unsigned long long)s->b2_recs, (unsigned long long)s->b2_runs,
+            (unsigned long long)s->b2_frames, (unsigned long long)s->fallback_recs);
 }
 
 /* ---- installation --------------------------------------------------------- */
@@ -401,6 +499,7 @@ static const site SITES[] = {
     { CONSUMER_OFFSET, 0xd20, 0xaa8ba78be844c1c9ull },
     { PRODUCER_OFFSET, 0x12c, 0xec8a22e58c66155dull },
     { SPHERE_OFFSET, 0xdc, 0xb6d9e10599ff60ull },
+    { BOUNDS_OFFSET, 0xf8, 0x2e21c35f0e47ffaeull },
     { 0x2533970, 0x124, 0x25cae8e877d8caf7ull },            /* camera constants */
 };
 
@@ -443,19 +542,26 @@ void bs_mesh_setup(const bs_image_info *img, bs_mesh_log_fn log) {
     M.log = log;
     M.base = img->base;
     const uintptr_t base = (uintptr_t)img->base;
+    const char *px = getenv("BS_MESH_LOD_PX");
     const bs_mesh_cfg cfg = {
         .sort = on("BS_MESH_SORT"), .lod = on("BS_MESH_LOD"),
         .census = on("BS_MESH_CENSUS"),
+        .batch = on("BS_MESH_BATCH") || on("BS_MESH_SUBMESH_SORT"),
         .lod_px = (float)env_num("BS_MESH_LOD_PX", 2.5),
+        /* An explicit pixel threshold selects pixel mode. */
+        .lod_ratio = px && *px ? 0.0f : (float)env_num("BS_MESH_LOD_RATIO", 0.0018),
         .lod_max_r = (float)env_num("BS_MESH_LOD_MAX_R", 0),
+        .height = (float)env_num("BS_MESH_HEIGHT", 0),
         .lod_min = (uint32_t)env_num("BS_MESH_LOD_MIN", 500),
         .max_draws = (uint32_t)env_num("BS_MESH_MAX_DRAWS", 0),
+        .batch_min = (uint32_t)env_num("BS_MESH_BATCH_MIN", 4),
         /* __DATA_CONST (the vtables) follows __TEXT inside this window. */
         .image_lo = base, .image_hi = base + 0x4000000,
-        .sphere_fn = base + SPHERE_OFFSET, .queue_fn = base + PRODUCER_OFFSET,
+        .sphere_fn = base + SPHERE_OFFSET, .bounds_fn = base + BOUNDS_OFFSET,
+        .queue_fn = base + PRODUCER_OFFSET,
     };
     bs_mesh_config(&cfg);
-    if (!cfg.sort && !cfg.lod && !cfg.census && !cfg.max_draws) return;
+    if (!cfg.sort && !cfg.lod && !cfg.census && !cfg.batch && !cfg.max_draws) return;
 
     M.requested++;
     if (!verified(img)) {
@@ -477,9 +583,10 @@ void bs_mesh_setup(const bs_image_info *img, bs_mesh_log_fn log) {
     }
     M.installed++;
     M.live = true;
-    say("mesh_opt layer1@0x%llx verified and installed (sort=%d lod=%d census=%d "
-        "lod_px=%.2f lod_min=%u max_r=%.1f max_draws=%u)", CALL_OFFSET, cfg.sort,
-        cfg.lod, cfg.census, cfg.lod_px, cfg.lod_min, cfg.lod_max_r, cfg.max_draws);
+    say("mesh_opt layer1@0x%llx verified and installed (sort=%d lod=%d census=%d batch=%d "
+        "lod_ratio=%.4f lod_px=%.2f lod_min=%u max_r=%.1f max_draws=%u)", CALL_OFFSET,
+        cfg.sort, cfg.lod, cfg.census, cfg.batch, cfg.lod_ratio, cfg.lod_px, cfg.lod_min,
+        cfg.lod_max_r, cfg.max_draws);
 }
 
 void bs_mesh_counts(unsigned *requested, unsigned *installed) {

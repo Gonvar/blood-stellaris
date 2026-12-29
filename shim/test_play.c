@@ -376,6 +376,138 @@ static void test_deadline(void) {
     bs_play_shutdown();
 }
 
+static void test_share_gate(void) {
+    const uint64_t budget = HZ / 60;
+    static uint8_t flag;
+    static int32_t tpt = 1;
+    const bs_warp_api api = { f_init, f_update, f_stats, f_free, NULL };
+    CHECK(bs_gov_start(&api, 60, 1, 16, &tpt, HZ));
+    bs_play_test_deadline(16, 0.35, 19 * MS, 30 * MS);
+    bs_play_test_pump_flag(&flag);
+    CHECK(!bs_play_share_gate());               /* call sites would reject it */
+    flag = 1;
+    const uint64_t t0 = __builtin_arm_rsr64("cntvct_el0");
+    uint64_t yes = 0;
+    for (int i = 0; i < 100000; i++) yes += bs_play_share_gate();
+    const uint64_t took = __builtin_arm_rsr64("cntvct_el0") - t0;
+    CHECK(yes >= 1 && yes <= 1 + took / budget);    /* no frame came: no storm */
+    bs_play_test_deadline(16, 0.35, 19 * MS, 30 * MS);
+    bs_play_test_pump_flag(NULL);
+    CHECK(bs_play_share_gate());                /* interval 0 before a tick */
+    bs_play_shutdown();
+}
+
+/* Peacetime at fastest speed: 4.83 ms ticks, 5 ms from the batch to present. */
+static void test_pacing(void) {
+    const uint64_t budget = HZ / 60, tick = 483 * MS / 100;
+    CHECK(!bs_deadline_last(0, 16, 0, tick, 5 * MS, budget));
+    CHECK(bs_deadline_last(1, 16, tick, tick, 5 * MS, budget));     /* never a third */
+    CHECK(bs_deadline_last(0, 16, 2 * MS, tick, 5 * MS, budget));   /* late start */
+
+    static int32_t tpt = 1;
+    const bs_warp_api api = { f_init, f_update, f_stats, f_free, NULL };
+    CHECK(bs_gov_start(&api, 60, 1, 16, &tpt, HZ));
+    bs_play_test_deadline(16, 0, tick, MS);
+    set_state(4, 0, 0);
+    answer = 2;
+    bs_gov_before_turn(idler, 3000 * HZ);
+    sim(1, MS);
+    bs_gov_before_turn(idler, 3000 * HZ + 10 * MS);
+    uint64_t now = __builtin_arm_rsr64("cntvct_el0");
+    bs_play_test_present(now);
+    CHECK(!bs_tick_is_last(0));                 /* 1 ms render alone: room */
+    bs_play_test_turn_end(now - 9 * MS);
+    bs_play_test_present(now);                  /* but the tail is 9 ms */
+    CHECK(bs_tick_is_last(0));
+    bs_play_test_deadline(16, 0, tick, MS);
+    now = __builtin_arm_rsr64("cntvct_el0");
+    bs_play_test_present(now - 8 * MS);         /* the frame began 8 ms ago */
+    CHECK(bs_tick_is_last(0));
+    bs_tick_enter_hook = NULL;
+    bs_tick_exit_hook = NULL;
+    bs_play_shutdown();
+}
+
+static struct { int appends, flushes, trails, updates; double dt; } FXC;
+static void f_append(const void *r, int n) { (void)r; (void)n; FXC.appends++; }
+static void f_flush(void *c, void *a, void *b) { (void)c; (void)a; (void)b; FXC.flushes++; }
+static void f_trail(void *t, void *c) { (void)t; (void)c; FXC.trails++; }
+static void f_up(void *s, const void *e, const void *d, double dt) {
+    (void)s; (void)e; (void)d;
+    FXC.updates++;
+    FXC.dt += dt;
+}
+
+static void test_fx(void) {
+    uint8_t *base = calloc(1, 0x3610000);
+    CHECK(base != NULL);
+    static uint8_t buckets[3 * 0x18];
+    const int32_t n = 3, bytes = 64;
+    memcpy(buckets + 8, &bytes, 4);
+    memcpy(buckets + 2 * 0x18 + 8, &bytes, 4);  /* two of three hold data */
+    put(base, 0x35c6c20, buckets);
+    memcpy(base + 0x35c6c2c, &n, 4);
+    bs_gl_append_orig = f_append;
+    bs_gl_flush_orig = f_flush;
+    bs_gl_trail_orig = f_trail;
+    bs_gl_update_orig = f_up;
+
+    bs_fx_config(base, 3, 4, true);
+    for (int i = 0; i < 3; i++) bs_particle_flush(NULL, NULL, NULL);
+    bs_particle_append(NULL, 1);                /* no present yet: no cap */
+    CHECK(FXC.appends == 1);
+    bs_fx_frame(10);
+    bs_particle_append(NULL, 1);
+    bs_particle_flush(NULL, NULL, NULL);        /* 2 batches */
+    bs_particle_append(NULL, 1);
+    bs_particle_flush(NULL, NULL, NULL);        /* 4 */
+    bs_particle_append(NULL, 1);
+    CHECK(FXC.appends == 3 && FXC.flushes == 5);
+    bs_fx_frame(10);
+    bs_particle_append(NULL, 1);
+    CHECK(FXC.appends == 4);
+
+    static uint8_t trails[400 * 0xe50];
+    for (int i = 0; i < 400; i++) bs_trail_draw(trails + i * 0xe50, NULL);
+    CHECK(FXC.trails == 400);                   /* the first frame is whole */
+    bs_fx_frame(10);
+    FXC.trails = 0;
+    for (int i = 0; i < 400; i++) bs_trail_draw(trails + i * 0xe50, NULL);
+    const int drawn = FXC.trails;
+    CHECK(drawn > 60 && drawn < 140);
+    bs_fx_frame(10);
+    FXC.trails = 0;
+    for (int i = 0; i < 400; i++) bs_trail_draw(trails + i * 0xe50, NULL);
+    CHECK(FXC.trails == drawn);                 /* the same choice each frame */
+    for (int f = 0; f < 2; f++) {
+        bs_fx_frame(10);
+        for (int i = 0; i < 50; i++) bs_trail_draw(trails + i * 0xe50, NULL);
+    }
+    FXC.trails = 0;
+    bs_fx_frame(10);
+    for (int i = 0; i < 50; i++) bs_trail_draw(trails + i * 0xe50, NULL);
+    CHECK(FXC.trails == 50);                    /* small fleets are whole */
+
+    static int sys;
+    for (int i = 0; i < 4; i++) bs_particle_update(&sys, NULL, NULL, 0.5);
+    CHECK(FXC.updates == 4 && FXC.dt == 2.0);   /* light frames: every call */
+    for (int i = 0; i < 40; i++) bs_fx_frame(40);
+    FXC.updates = 0;
+    FXC.dt = 0;
+    for (int i = 0; i < 9; i++) bs_particle_update(&sys, NULL, NULL, 0.5);
+    CHECK(FXC.updates == 4 && FXC.dt == 4.0);   /* one step still carried */
+    bs_particle_update(&sys, NULL, NULL, 0);    /* paused: passed through */
+    CHECK(FXC.updates == 5 && FXC.dt == 4.0);
+    for (int i = 0; i < 40; i++) bs_fx_frame(8);
+    bs_particle_update(&sys, NULL, NULL, 0.5);
+    CHECK(FXC.dt == 5.0);                       /* carried time is not lost */
+    bs_fx_stats st;
+    bs_fx_get_stats(&st);
+    CHECK(st.emitters_dropped == 1 && st.batches_drawn == 10 && st.updates_skipped == 5);
+    bs_fx_config(NULL, 0, 0, false);
+    free(base);
+}
+
 static void test_real_blood(void) {
     void *lib = dlopen("../build/libblood_stellaris.dylib", RTLD_NOW | RTLD_LOCAL);
     if (!lib) {
@@ -421,6 +553,9 @@ int main(void) {
     test_cursor();
     test_lod();
     test_deadline();
+    test_share_gate();
+    test_pacing();
+    test_fx();
     test_real_blood();
     printf("test_play: %s\n", failures ? "FAIL" : "PASS");
     return failures != 0;

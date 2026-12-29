@@ -318,6 +318,156 @@ void bs_gl_restore(void) {
     L.good_s = 0;
 }
 
+/* ---- particle cap, trail thinning, half-rate particle simulation --------- */
+
+/* +0x2569d14 builds each emitter's 0x60-byte records on its stack, flushes the
+ * buckets (+0x25696e4) when they would overflow and at the end of each effect,
+ * then appends (+0x2569ba4). The append only copies into the bucket and matrix
+ * arrays, so leaving it out leaves nothing allocated or half-written. */
+#define APPEND_OFFSET 0x2569ba4ull
+#define APPEND_LEN 0x170
+#define APPEND_HASH 0x9088d835c5615c96ull
+#define FLUSH_OFFSET 0x25696e4ull
+#define FLUSH_LEN 0x3bc
+#define FLUSH_HASH 0x725972902c1fd7e5ull
+#define BUCKETS_OFFSET 0x35c6c20ull         /* pointer; stride 0x18, bytes +8 */
+#define BUCKET_COUNT_OFFSET 0x35c6c2cull
+#define MAX_BUCKETS 4096
+/* One call per trail; it already returns early for short or stale ones. */
+#define TRAIL_OFFSET 0x1b4d468ull
+#define TRAIL_LEN 0x3e0
+#define TRAIL_HASH 0xcf504aa0883945cdull
+#define TRAILS_ON 100                       /* thin when a frame had more... */
+#define TRAILS_OFF 80                       /* ...until one has no more */
+/* The BL under the Update.Particles test (+0x2484150). */
+#define UPDATE_SITE 0x248416cull
+#define UPDATE_SITE_START 0x2484148ull
+#define UPDATE_SITE_LEN 0x30
+#define UPDATE_SITE_HASH 0x52d3c47559349fc8ull
+#define UPDATE_OFFSET 0x29365a4ull
+#define UPDATE_LEN 0x40
+#define UPDATE_HASH 0x0b84baf49b410577ull
+#define HEAVY_ON_MS 16.0
+#define HEAVY_OFF_MS 15.0
+#define SYSTEMS 4
+
+bs_append_fn bs_gl_append_orig;
+bs_flush_fn bs_gl_flush_orig;
+bs_trail_fn bs_gl_trail_orig;
+bs_update_fn bs_gl_update_orig;
+
+/* Main thread only (the render and particle update paths). */
+static struct {
+    const uint8_t *base;
+    uint32_t cap, trail_k;
+    bool half, half_live, seen_frame, thinning, heavy;
+    uint32_t batches, trails;       /* this frame */
+    double frame_ema;
+    uint64_t last_present;
+    struct { void *system; double carry; bool skip; } sys[SYSTEMS];
+    unsigned next_sys;
+    bs_fx_stats st;
+} FX;
+
+void bs_fx_config(const uint8_t *base, uint32_t cap, uint32_t trail_k, bool half_rate) {
+    memset(&FX, 0, sizeof FX);
+    FX.base = base;
+    FX.cap = cap;
+    FX.trail_k = trail_k > 1 ? trail_k : 0;
+    FX.half = half_rate;
+}
+
+void bs_fx_get_stats(bs_fx_stats *out) { *out = FX.st; }
+
+void bs_fx_frame(double ms) {
+    FX.seen_frame = true;
+    FX.batches = 0;
+    if (FX.trails) {                /* a frame without the pass says nothing */
+        FX.thinning = FX.trails > (FX.thinning ? TRAILS_OFF : TRAILS_ON);
+        FX.trails = 0;
+    }
+    if (ms > 0 && ms < 1000) {      /* not a loading gap */
+        FX.frame_ema = FX.frame_ema > 0 ? (FX.frame_ema * 7 + ms) / 8 : ms;
+        FX.heavy = FX.frame_ema > (FX.heavy ? HEAVY_OFF_MS : HEAVY_ON_MS);
+    }
+}
+
+/* One draw per non-empty bucket. */
+static uint32_t pending_batches(void) {
+    int32_t n;
+    memcpy(&n, FX.base + BUCKET_COUNT_OFFSET, sizeof n);
+    const uint8_t *buckets;
+    memcpy(&buckets, FX.base + BUCKETS_OFFSET, sizeof buckets);
+    if (!buckets || n < 1 || n > MAX_BUCKETS) return 0;
+    uint32_t used = 0;
+    for (int32_t i = 0; i < n; i++) {
+        int32_t bytes;
+        memcpy(&bytes, buckets + (size_t)i * 0x18 + 8, sizeof bytes);
+        used += bytes != 0;
+    }
+    return used;
+}
+
+void bs_particle_flush(void *ctx, void *a, void *b) {
+    if (FX.cap) {
+        const uint32_t n = pending_batches();
+        FX.batches += n;
+        FX.st.batches_drawn += n;
+    }
+    bs_gl_flush_orig(ctx, a, b);
+}
+
+/* Without a present to reset the count the cap would stick, hence seen_frame. */
+void bs_particle_append(const void *records, int count) {
+    if (FX.cap && FX.seen_frame && FX.batches >= FX.cap) {
+        FX.st.emitters_dropped++;
+        return;
+    }
+    FX.st.emitters_kept++;
+    bs_gl_append_orig(records, count);
+}
+
+/* The choice depends on the trail's address only, so it does not flicker. */
+void bs_trail_draw(void *trail, void *camera) {
+    FX.trails++;
+    if (FX.thinning && FX.trail_k &&
+        ((((uint64_t)(uintptr_t)trail >> 4) * 0x9E3779B97F4A7C15ull) >> 32) % FX.trail_k) {
+        FX.st.trails_thinned++;
+        return;
+    }
+    FX.st.trails_drawn++;
+    bs_gl_trail_orig(trail, camera);
+}
+
+/* The game's Update.Particles toggle would drop the skipped frame's time step
+ * and run effects at half speed; carry it into the next call instead. The
+ * callee sub-steps large steps. */
+void bs_particle_update(void *system, const void *eye, const void *dir, double dt) {
+    if (!pthread_main_np() || dt == 0) {
+        bs_gl_update_orig(system, eye, dir, dt);
+        return;
+    }
+    unsigned i = 0;
+    while (i < SYSTEMS && FX.sys[i].system != system) i++;
+    if (i == SYSTEMS) {
+        i = FX.next_sys++ % SYSTEMS;
+        FX.sys[i].system = system;
+        FX.sys[i].carry = 0;
+        FX.sys[i].skip = false;
+    }
+    if (FX.heavy && FX.sys[i].skip) {
+        FX.sys[i].skip = false;
+        FX.sys[i].carry += dt;
+        FX.st.updates_skipped++;
+        return;
+    }
+    FX.sys[i].skip = true;
+    const double step = dt + FX.sys[i].carry;
+    FX.sys[i].carry = 0;
+    FX.st.updates_run++;
+    bs_gl_update_orig(system, eye, dir, step);
+}
+
 /* ---- per frame ------------------------------------------------------------ */
 
 void bs_gl_frame(const bs_fps *fps, uint64_t now, bool paused) {
@@ -327,6 +477,11 @@ void bs_gl_frame(const bs_fps *fps, uint64_t now, bool paused) {
         cursor_tried = true;
         say(bs_cursor_install() ? "gl_opt cursor_dedup installed on -[NSCursor set]"
                                 : "gl_opt cursor_dedup refused: no NSCursor class");
+    }
+    if (FX.cap || FX.trail_k || FX.half_live) {
+        bs_fx_frame(FX.last_present
+                        ? (double)(now - FX.last_present) * 1e3 / (double)fps->hz : 0);
+        FX.last_present = now;
     }
     if (!S.lod_live) return;
     if (paused) {
@@ -401,6 +556,69 @@ static bool on(const char *name) {
     return v && strcmp(v, "1") == 0;
 }
 
+static bool entry_patch(const bs_image_info *img, bs_hook *h, const char *name,
+                        uint64_t offset, size_t len, uint64_t hash, void *replacement,
+                        void **orig) {
+    S.requested++;
+    if (!text_matches(img, offset, len, hash)) {
+        say("gl_opt %s@0x%llx refused: game bytes differ from the verified build", name,
+            (unsigned long long)offset);
+        return false;
+    }
+    const bs_hook_status rc = bs_hook_install_entry(
+        h, (void *)((uintptr_t)img->base + offset), replacement, orig, img->text_end);
+    if (rc != BS_HOOK_OK) {
+        say("gl_opt %s@0x%llx NOT installed: %s", name, (unsigned long long)offset,
+            bs_hook_strerror(rc));
+        return false;
+    }
+    S.installed++;
+    say("gl_opt %s@0x%llx verified and installed", name, (unsigned long long)offset);
+    return true;
+}
+
+static uint32_t env_count(const char *name, long max) {
+    const char *v = getenv(name);
+    const long n = v && *v ? strtol(v, NULL, 10) : 0;
+    return n < 0 ? 0 : n > max ? (uint32_t)max : (uint32_t)n;
+}
+
+static void install_fx(const bs_image_info *img) {
+    static bs_hook flush, append, trail, update;
+    const uint32_t cap = env_count("BS_PARTICLE_CAP", 100000);
+    const uint32_t k = env_count("BS_TRAIL_THIN", 1000);
+    bs_fx_config(img->base, 0, 0, false);
+    /* The cap needs both: the count and the thing it gates. */
+    if (cap &&
+        entry_patch(img, &flush, "particle_flush", FLUSH_OFFSET, FLUSH_LEN, FLUSH_HASH,
+                    (void *)bs_particle_flush, (void **)&bs_gl_flush_orig) &&
+        entry_patch(img, &append, "particle_cap", APPEND_OFFSET, APPEND_LEN, APPEND_HASH,
+                    (void *)bs_particle_append, (void **)&bs_gl_append_orig))
+        FX.cap = cap;
+    if (k > 1 &&
+        entry_patch(img, &trail, "trail_thin", TRAIL_OFFSET, TRAIL_LEN, TRAIL_HASH,
+                    (void *)bs_trail_draw, (void **)&bs_gl_trail_orig))
+        FX.trail_k = k;
+    if (!on("BS_HALF_RATE_FX")) return;
+    S.requested++;
+    if (!text_matches(img, UPDATE_SITE_START, UPDATE_SITE_LEN, UPDATE_SITE_HASH) ||
+        !text_matches(img, UPDATE_OFFSET, UPDATE_LEN, UPDATE_HASH)) {
+        say("gl_opt half_rate_fx@0x%llx refused: game bytes differ from the verified build",
+            UPDATE_SITE);
+        return;
+    }
+    const bs_hook_status rc = bs_hook_install_call(
+        &update, (void *)((uintptr_t)img->base + UPDATE_SITE), (void *)bs_particle_update,
+        (void **)&bs_gl_update_orig);
+    if (rc != BS_HOOK_OK) {
+        say("gl_opt half_rate_fx@0x%llx NOT installed: %s", UPDATE_SITE, bs_hook_strerror(rc));
+        return;
+    }
+    S.installed++;
+    FX.half = FX.half_live = true;
+    say("gl_opt half_rate_fx@0x%llx verified and installed", UPDATE_SITE);
+}
+
 void bs_gl_setup(const bs_image_info *img, bs_gl_log_fn log) {
     S.log = log;
     bs_gl_vbup_config(img->base, on("BS_GL_ORPHAN"), on("BS_GL_ORPHAN_ALL"),
@@ -411,6 +629,7 @@ void bs_gl_setup(const bs_image_info *img, bs_gl_log_fn log) {
     S.mt = on("BS_GL_MT");
     if (S.orphan || S.ring) install_vbup(img);
     if (S.lod) install_lod(img);
+    install_fx(img);
     if (S.cursor)
         say("gl_opt cursor_dedup armed: installs at the first present (NSCursor %s)",
             cursor_method() ? "found" : "not loaded yet");
@@ -423,7 +642,9 @@ void bs_gl_counts(unsigned *requested, unsigned *installed) {
     *installed = S.installed;
 }
 
-bool bs_gl_wants_present(void) { return S.cursor || S.lod_live || S.mt; }
+bool bs_gl_wants_present(void) {
+    return S.cursor || S.lod_live || S.mt || FX.cap || FX.trail_k || FX.half_live;
+}
 bool bs_gl_wants_render(void) { return S.lod_live; }
 
 void bs_gl_log_stats(const char *why) {
@@ -448,4 +669,18 @@ void bs_gl_log_stats(const char *why) {
     if (S.lod_live)
         say("gl_opt(%s) adaptive_lod level=%d steps_down=%llu steps_up=%llu", why,
             L.level, (unsigned long long)L.steps_down, (unsigned long long)L.steps_up);
+    if (FX.cap)
+        say("particle_cap(%s) cap=%u batches_drawn=%llu emitters_kept=%llu "
+            "emitters_dropped=%llu", why, FX.cap,
+            (unsigned long long)FX.st.batches_drawn,
+            (unsigned long long)FX.st.emitters_kept,
+            (unsigned long long)FX.st.emitters_dropped);
+    if (FX.trail_k)
+        say("trail_thin(%s) k=%u drawn=%llu thinned=%llu", why, FX.trail_k,
+            (unsigned long long)FX.st.trails_drawn,
+            (unsigned long long)FX.st.trails_thinned);
+    if (FX.half_live)
+        say("half_rate_fx(%s) skipped_frames=%llu run_frames=%llu", why,
+            (unsigned long long)FX.st.updates_skipped,
+            (unsigned long long)FX.st.updates_run);
 }
