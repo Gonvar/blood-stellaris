@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "mesh_inst.h"
 #include "mesh_opt.h"
 
 #define CALL_OFFSET 0x25319a8ull
@@ -271,6 +272,7 @@ static uint32_t cap_evenly(uint32_t n, uint32_t kept, uint32_t cap) {
 }
 
 #include "mesh_batch_impl.h"
+#include "mesh_inst_impl.h"
 
 /* Fill scratch[] from recs[0..n); returns the number of records to submit, or
  * -1 to leave the queue as it is. */
@@ -354,7 +356,7 @@ static int32_t prepare(const bs_mesh_rec *recs, uint32_t n, const void *cam,
     M.s.groups += groups;
     M.s.runs_in += runs_in;
 
-    const bool sort = (M.cfg.sort || M.cfg.batch) && n >= SORT_MIN && runs_in > groups;
+    const bool sort = (M.cfg.sort || M.cfg.batch || M.cfg.inst) && n >= SORT_MIN && runs_in > groups;
     if (!sort && kept == n) {
         M.s.runs_out += runs_in;
         return -1;
@@ -405,11 +407,14 @@ uint64_t bs_mesh_run(bs_mesh_queue *q, bs_mesh_render_fn orig, void *gfx,
     const uint64_t cost = cntvct() - t0;
     M.prep_ticks += cost;
     if (cost > M.prep_max) M.prep_max = cost;
-    if (M.cfg.batch) {
+    if (M.cfg.batch || M.cfg.inst) {
         uint64_t ret = 0;
+        const bs_mesh_rec *const src = m < 0 ? recs : scratch;
+        const uint32_t count = (uint32_t)(m < 0 ? n : m);
         M.busy = true;
-        const bool drawn = batch_render(q, orig, gfx, cam, layer, m < 0 ? recs : scratch,
-                                        (uint32_t)(m < 0 ? n : m), &ret);
+        const bool drawn =
+            (M.cfg.inst && inst_render(q, orig, gfx, cam, layer, src, count, &ret)) ||
+            (M.cfg.batch && batch_render(q, orig, gfx, cam, layer, src, count, &ret));
         M.busy = false;
         if (drawn) return ret;
     }
@@ -481,12 +486,21 @@ void bs_mesh_log_stats(const char *why) {
         (unsigned long long)M.ratio_hist[1], (unsigned long long)M.ratio_hist[2],
         (unsigned long long)M.ratio_hist[3], (unsigned long long)M.ratio_hist[4],
         (unsigned long long)M.ratio_hist[5]);
-    if (M.cfg.batch)
+    if (M.cfg.batch || M.cfg.inst) {
+        bs_inst_stats b3;
+        bs_inst_get_stats(&b3);
         say("mesh_batch(%s) b2_draws=%llu b2_calls=%llu b2_recs=%llu b2_runs=%llu "
-            "b2_frames=%llu fallback_recs=%llu b3=not_built", why,
+            "b2_frames=%llu b3_instanced_calls=%llu b3_instanced_recs=%llu b3_groups=%llu "
+            "b3_progs_ok=%llu b3_progs_fallback=%llu b3_gl_errors=%llu "
+            "b3_layout_mismatches=%llu fallback_recs=%llu", why,
             (unsigned long long)s->b2_draws, (unsigned long long)s->b2_calls,
             (unsigned long long)s->b2_recs, (unsigned long long)s->b2_runs,
-            (unsigned long long)s->b2_frames, (unsigned long long)s->fallback_recs);
+            (unsigned long long)s->b2_frames, (unsigned long long)b3.calls,
+            (unsigned long long)b3.recs, (unsigned long long)s->b3_groups,
+            (unsigned long long)b3.progs_ok, (unsigned long long)b3.progs_fallback,
+            (unsigned long long)b3.gl_errors, (unsigned long long)b3.mismatches,
+            (unsigned long long)s->fallback_recs);
+    }
 }
 
 /* ---- installation --------------------------------------------------------- */
@@ -547,6 +561,8 @@ void bs_mesh_setup(const bs_image_info *img, bs_mesh_log_fn log) {
         .sort = on("BS_MESH_SORT"), .lod = on("BS_MESH_LOD"),
         .census = on("BS_MESH_CENSUS"),
         .batch = on("BS_MESH_BATCH") || on("BS_MESH_SUBMESH_SORT"),
+        .inst = on("BS_MESH_INSTANCE"),
+        .inst_min = (uint32_t)env_num("BS_MESH_INSTANCE_MIN", 8),
         .lod_px = (float)env_num("BS_MESH_LOD_PX", 2.5),
         /* An explicit pixel threshold selects pixel mode. */
         .lod_ratio = px && *px ? 0.0f : (float)env_num("BS_MESH_LOD_RATIO", 0.0018),
@@ -561,7 +577,8 @@ void bs_mesh_setup(const bs_image_info *img, bs_mesh_log_fn log) {
         .queue_fn = base + PRODUCER_OFFSET,
     };
     bs_mesh_config(&cfg);
-    if (!cfg.sort && !cfg.lod && !cfg.census && !cfg.batch && !cfg.max_draws) return;
+    if (!cfg.sort && !cfg.lod && !cfg.census && !cfg.batch && !cfg.inst && !cfg.max_draws)
+        return;
 
     M.requested++;
     if (!verified(img)) {
@@ -583,8 +600,13 @@ void bs_mesh_setup(const bs_image_info *img, bs_mesh_log_fn log) {
     }
     M.installed++;
     M.live = true;
+    if (cfg.inst) {
+        M.requested++;
+        if (bs_inst_install(img, log)) M.installed++;
+        else M.cfg.inst = false;
+    }
     say("mesh_opt layer1@0x%llx verified and installed (sort=%d lod=%d census=%d batch=%d "
-        "lod_ratio=%.4f lod_px=%.2f lod_min=%u max_r=%.1f max_draws=%u)", CALL_OFFSET,
+        "lod_ratio=%.4f lod_px=%.2f lod_min=%u max_r=%.2f max_draws=%u)", CALL_OFFSET,
         cfg.sort, cfg.lod, cfg.census, cfg.batch, cfg.lod_ratio, cfg.lod_px, cfg.lod_min,
         cfg.lod_max_r, cfg.max_draws);
 }

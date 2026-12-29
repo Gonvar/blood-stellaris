@@ -1,0 +1,172 @@
+/*
+ * Phase 6 / B3: group identical rigid ships and draw each group as one ship
+ * plus instances (mesh_inst.h). Included only by mesh_opt.c, after
+ * mesh_batch_impl.h.
+ *
+ * Besides the record's matrix, the consumer +0x2559380 reads per object:
+ *
+ *   +0x48  16 bytes, constant c4 (+0x25596b4)
+ *   +0x60  resource            +0x70 animation     +0x78 pass flags
+ *   +0xb0  custom constants, +0xb8 their size, copied to c5.. (+0x25596bc)
+ *   +0xc8  per level (stride 0x18) a pointer at +8 to per sub-mesh settings,
+ *          stride 0x38: texture ids at +0, +4, +8, +0xc and the opaque layer's
+ *          effect at +0x14 (+0x2559854..a40)
+ *   +0xf8..+0x120 texture overrides, +0x128 their first slot (+0x2559a44)
+ *
+ * Ships share a group only if all of it except the matrix is equal, so what the
+ * engine sets up for the representative is right for every instance.
+ */
+#define OBJ_EXTRA 0x48
+#define OBJ_CUSTOM_SIZE 0xb8
+#define OBJ_SETTINGS 0xc8
+#define OBJ_SLOT 0x128
+#define SETTINGS_STRIDE 0x38
+#define INST_MAX_SUB 16
+#define INST_MAX_CUSTOM 1024
+#define INST_MAX_GROUPS 512
+
+typedef struct {
+    const uint8_t *obj, *custom, *settings;
+    int32_t level, custom_size;
+    uint32_t subs;
+    uint64_t hash;
+} inst_key;
+
+static const uint8_t SETTING_FIELDS[] = { 0x0, 0x4, 0x8, 0xc, 0x14 };
+
+static uint64_t mix(uint64_t h, const void *data, size_t len) {
+    const uint8_t *p = data;
+    for (; len >= 8; p += 8, len -= 8) {
+        uint64_t v;
+        memcpy(&v, p, sizeof v);
+        h = (h ^ v) * 0x100000001b3ull;
+    }
+    for (; len; p++, len--) h = (h ^ *p) * 0x100000001b3ull;
+    return h;
+}
+
+static bool inst_key_of(const bs_mesh_rec *r, inst_key *k) {
+    uintptr_t geom;
+    if (!record_geometry(r, &geom, &k->subs) || k->subs > INST_MAX_SUB) return false;
+    const uintptr_t obj = (uintptr_t)r->object;
+    if (*(const uint8_t *)(obj + OBJ_FLAGS) || ptr_at(obj + OBJ_ANIM)) return false;
+    k->obj = (const uint8_t *)obj;
+    k->level = r->level;
+    k->custom = (const uint8_t *)ptr_at(obj + OBJ_CUSTOM);
+    k->custom_size = 0;
+    if (k->custom) {
+        memcpy(&k->custom_size, k->obj + OBJ_CUSTOM_SIZE, sizeof k->custom_size);
+        if (!plausible((uintptr_t)k->custom) || k->custom_size < 0 ||
+            k->custom_size > INST_MAX_CUSTOM)
+            return false;
+    }
+    const uintptr_t levels = ptr_at(obj + OBJ_SETTINGS);
+    if (!plausible(levels)) return false;
+    const uintptr_t s = ptr_at(levels + (uintptr_t)r->level * LVL_STRIDE + LVL_DATA);
+    if (!plausible(s)) return false;
+    k->settings = (const uint8_t *)s;
+
+    uint64_t h = 0xcbf29ce484222325ull;
+    h = mix(h, k->obj + OBJ_RESOURCE, 8);
+    h = mix(h, &k->level, sizeof k->level);
+    h = mix(h, k->obj + OBJ_EXTRA, 16);
+    h = mix(h, k->obj + OBJ_OVERRIDES, 8 * OVERRIDE_COUNT);
+    h = mix(h, k->obj + OBJ_SLOT, 4);
+    h = mix(h, k->custom, (size_t)k->custom_size);
+    for (uint32_t j = 0; j < k->subs; j++)
+        for (size_t f = 0; f < sizeof SETTING_FIELDS; f++)
+            h = mix(h, k->settings + j * SETTINGS_STRIDE + SETTING_FIELDS[f], 4);
+    k->hash = h;
+    return true;
+}
+
+static bool inst_key_equal(const inst_key *a, const inst_key *b) {
+    if (a->hash != b->hash || a->level != b->level || a->subs != b->subs ||
+        a->custom_size != b->custom_size || !a->custom != !b->custom ||
+        memcmp(a->obj + OBJ_RESOURCE, b->obj + OBJ_RESOURCE, 8) ||
+        memcmp(a->obj + OBJ_EXTRA, b->obj + OBJ_EXTRA, 16) ||
+        memcmp(a->obj + OBJ_OVERRIDES, b->obj + OBJ_OVERRIDES, 8 * OVERRIDE_COUNT) ||
+        memcmp(a->obj + OBJ_SLOT, b->obj + OBJ_SLOT, 4) ||
+        (a->custom_size && memcmp(a->custom, b->custom, (size_t)a->custom_size)))
+        return false;
+    for (uint32_t j = 0; j < a->subs; j++)
+        for (size_t f = 0; f < sizeof SETTING_FIELDS; f++)
+            if (memcmp(a->settings + j * SETTINGS_STRIDE + SETTING_FIELDS[f],
+                       b->settings + j * SETTINGS_STRIDE + SETTING_FIELDS[f], 4))
+                return false;
+    return true;
+}
+
+static struct { inst_key key; uint32_t first, count, at; } inst_groups[INST_MAX_GROUPS];
+static uint16_t inst_slot[2 * INST_MAX_GROUPS];   /* group + 1 */
+static uint16_t inst_gid[BS_MESH_MAX_RECS];       /* group + 1, 0 = ordinary */
+static bs_mesh_rec inst_recs[BS_MESH_MAX_RECS], inst_rest[BS_MESH_MAX_RECS];
+
+static uint32_t inst_split(const bs_mesh_rec *src, uint32_t n) {
+    uint32_t groups = 0;
+    memset(inst_slot, 0, sizeof inst_slot);
+    for (uint32_t i = 0; i < n; i++) {
+        inst_key k;
+        inst_gid[i] = 0;
+        if (!inst_key_of(&src[i], &k)) continue;
+        for (uint32_t s = (uint32_t)(k.hash >> 32);; s++) {
+            s &= 2 * INST_MAX_GROUPS - 1;
+            const uint32_t g = inst_slot[s];
+            if (g && inst_key_equal(&inst_groups[g - 1].key, &k)) {
+                inst_groups[g - 1].count++;
+                inst_gid[i] = (uint16_t)g;
+                break;
+            }
+            if (g) continue;
+            if (groups < INST_MAX_GROUPS) {
+                inst_groups[groups].key = k;
+                inst_groups[groups].count = 1;
+                inst_slot[s] = inst_gid[i] = (uint16_t)++groups;
+            }
+            break;
+        }
+    }
+    return groups;
+}
+
+/* Draw src[0..n). False: nothing was drawn, use another path. */
+static bool inst_render(bs_mesh_queue *q, bs_mesh_render_fn orig, void *gfx,
+                        const void *cam, uint64_t layer, const bs_mesh_rec *src,
+                        uint32_t n, uint64_t *ret) {
+    const uint32_t groups = inst_split(src, n);
+    const uint32_t min = M.cfg.inst_min > 2 ? M.cfg.inst_min : 2;
+    uint32_t total = 0, rest = 0;
+    for (uint32_t g = 0; g < groups; g++) {
+        if (inst_groups[g].count < min) continue;
+        inst_groups[g].first = inst_groups[g].at = total;
+        total += inst_groups[g].count;
+    }
+    if (!total) return false;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t g = inst_gid[i];
+        if (g && inst_groups[g - 1].count >= min) inst_recs[inst_groups[g - 1].at++] = src[i];
+        else inst_rest[rest++] = src[i];
+    }
+    bs_mesh_rec *const recs = q->recs;
+    const int32_t count = q->count;
+    for (uint32_t g = 0; g < groups; g++) {
+        const uint32_t m = inst_groups[g].count, first = inst_groups[g].first;
+        if (m < min) continue;
+        bs_inst_begin(&inst_recs[first], m);
+        *ret = batch_call(q, orig, gfx, cam, layer, &inst_recs[first], 1);
+        if (bs_inst_end()) {
+            M.s.b3_groups++;
+        } else {                        /* the others still have to be drawn */
+            memcpy(&inst_rest[rest], &inst_recs[first + 1],
+                   (m - 1) * sizeof *inst_rest);
+            rest += m - 1;
+        }
+    }
+    if (rest && !(M.cfg.batch && batch_render(q, orig, gfx, cam, layer, inst_rest, rest, ret))) {
+        *ret = batch_call(q, orig, gfx, cam, layer, inst_rest, rest);
+        M.s.fallback_recs += rest;
+    }
+    q->recs = recs;
+    q->count = count;
+    return true;
+}

@@ -63,16 +63,19 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                    --gl-single-data --mesh-sort --no-idle-sleep
                    --chunk-opt --target-memo --country-pair-memo --damage-memo
                    --deadline-cut and BS_GL_ORPHAN_ALL=1
+                   and BS_EMITTER_GUARD=1 (drop dead emitters before drawing)
                    A BS_* variable set to 0 still wins, e.g. BS_GL_ORPHAN=0
-  --play60-max     --play60 --mesh-lod --mesh-batch --particle-cap 120
-                   --trail-thin 4 --half-rate-fx --sim-share 0.30: most FPS in
-                   big battles, fewer effects and small ships
+  --play60-max     --play60 --mesh-lod --mesh-lod-max-r 1.35 --mesh-batch
+                   --particle-cap 120 --trail-thin 4 --sim-share 0.30: most FPS
+                   in big battles, fewer effects and turrets; ship hulls stay
   --particle-cap N after N particle batches in a frame, add no more emitters
                    (0 = off; BS_PARTICLE_CAP)
   --trail-thin K   with over 100 trails, draw 1 in K (0 = off; BS_TRAIL_THIN)
   --half-rate-fx   over 16 ms per frame, simulate particles every other frame
                    with the full time step (BS_HALF_RATE_FX=1)
-  --mesh-batch / --mesh-instance  BS_MESH_BATCH=1 / BS_MESH_INSTANCE=1
+  --mesh-batch     draw rigid groups sub-mesh first (BS_MESH_BATCH=1)
+  --mesh-instance  draw identical rigid ships instanced (BS_MESH_INSTANCE=1;
+                   opt-in; BS_DUMP_SHADERS=dir saves the shaders)
   --mesh-lod-px F / --mesh-lod-ratio F / --mesh-lod-max-r F
                    BS_MESH_LOD_PX / _RATIO / _MAX_R
   --gl-orphan      orphan the trail/particle vertex buffers before each upload
@@ -133,7 +136,7 @@ chunk="${BS_CHUNK_OPT:-0}" schunk="${BS_SHIP_CHUNK:-16}" tmemo="${BS_TARGET_MEMO
 tshadow="${BS_TARGET_MEMO_SHADOW:-0}" pmemo="${BS_COUNTRY_PAIR_MEMO:-0}" dmemo="${BS_DAMAGE_MEMO:-0}"
 dshadow="${BS_DAMAGE_MEMO_SHADOW:-0}" deadline="${BS_DEADLINE_CUT:-0}" share="${BS_SIM_SHARE_MIN:-0}"
 prefer="${BS_PREFER:-fps}" no_chunk=0 no_pmemo=0 no_deadline=0
-mbatch="${BS_MESH_BATCH:-0}" minst="${BS_MESH_INSTANCE:-0}"
+mbatch="${BS_MESH_BATCH:-0}" minst="${BS_MESH_INSTANCE:-0}" eguard="${BS_EMITTER_GUARD:-0}"
 pcap="${BS_PARTICLE_CAP:-0}" tthin="${BS_TRAIL_THIN:-0}" halffx="${BS_HALF_RATE_FX:-0}"
 lodpx="${BS_MESH_LOD_PX:-}" lodratio="${BS_MESH_LOD_RATIO:-}" lodmaxr="${BS_MESH_LOD_MAX_R:-}"
 # Explicit flags, applied after the loop so that a later preset cannot undo them.
@@ -191,9 +194,12 @@ while [ $# -gt 0 ]; do
                   if [ "$1" = --play60-max ]; then
                       mlod="${BS_MESH_LOD:-1}" mbatch="${BS_MESH_BATCH:-1}"
                       pcap="${BS_PARTICLE_CAP:-120}" tthin="${BS_TRAIL_THIN:-4}"
-                      halffx="${BS_HALF_RATE_FX:-1}" share="${BS_SIM_SHARE_MIN:-0.30}"
+                      share="${BS_SIM_SHARE_MIN:-0.30}"
+                      # Turrets are r 0.81-1.15, the smallest ship hull 1.66.
+                      lodmaxr="${lodmaxr:-1.35}"
                   fi
                   mode=active turbo=0 hz=60 target=60
+                  eguard="${BS_EMITTER_GUARD:-1}"
                   coalesce="${BS_COALESCE_EVENTS:-1}" novsync="${BS_NO_VSYNC:-1}"
                   worker="${BS_WORKER_OPT:-1}" math="${BS_FAST_MATH:-1}"
                   prefetch="${BS_PREFETCH:-1}" opinion="${BS_OPINION_CACHE:-1}"
@@ -286,7 +292,7 @@ args=(-gdpr-compliant "$@")
 
 if [ "$mode" = vanilla ]; then
     [ -z "$auto" ] || { echo "--auto-cmd/BS_AUTO_CMD needs the shim; use --probe" >&2; exit 2; }
-    case "$worker$math$prefetch$opinion$novsync$coalesce$orphan$ring$nocopy$cursor$lod$orphan_all$single$glmt$msort$mlod$census$nosleep$chunk$tmemo$tshadow$pmemo$dmemo$dshadow$deadline$mbatch$minst$halffx${pcap#0}${tthin#0}${share#0}${target#0}" in
+    case "$worker$math$prefetch$opinion$novsync$coalesce$orphan$ring$nocopy$cursor$lod$orphan_all$single$glmt$msort$mlod$census$nosleep$chunk$tmemo$tshadow$pmemo$dmemo$dshadow$deadline$mbatch$minst$eguard$halffx${pcap#0}${tthin#0}${share#0}${target#0}" in
         *[1-9]*) echo "performance patches need the shim; use --probe or --turbo" >&2; exit 2 ;;
     esac
     unset DYLD_INSERT_LIBRARIES
@@ -307,7 +313,7 @@ export BS_GL_ORPHAN="$orphan" BS_GL_VBO_RING="$ring" BS_NO_TARGET_COPY="$nocopy"
 export BS_CURSOR_DEDUP="$cursor" BS_ADAPTIVE_LOD="$lod"
 export BS_GL_ORPHAN_ALL="$orphan_all" BS_GL_SINGLE_DATA="$single" BS_GL_MT="$glmt"
 export BS_MESH_SORT="$msort" BS_MESH_LOD="$mlod" BS_MESH_CENSUS="$census" BS_NO_IDLE_SLEEP="$nosleep"
-export BS_MESH_BATCH="$mbatch" BS_MESH_INSTANCE="$minst"
+export BS_MESH_BATCH="$mbatch" BS_MESH_INSTANCE="$minst" BS_EMITTER_GUARD="$eguard"
 export BS_PARTICLE_CAP="$pcap" BS_TRAIL_THIN="$tthin" BS_HALF_RATE_FX="$halffx"
 [ -z "$lodpx" ] || export BS_MESH_LOD_PX="$lodpx"
 [ -z "$lodratio" ] || export BS_MESH_LOD_RATIO="$lodratio"

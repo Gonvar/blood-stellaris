@@ -18,6 +18,8 @@
  *                     changes visuals)
  *   BS_HALF_RATE_FX   1 = over 16 ms per frame, simulate particles every other
  *                     frame with the accumulated time step
+ *   BS_EMITTER_GUARD  1 = before each particle draw, drop queued emitters that
+ *                     are no longer live emitter objects (crash guard)
  */
 #ifndef BS_GL_OPT_H
 #define BS_GL_OPT_H
@@ -86,6 +88,12 @@ typedef struct {
         trails_thinned, updates_skipped, updates_run;
 } bs_fx_stats;
 void bs_fx_get_stats(bs_fx_stats *out);
+
+/* ---- particle draw queue guard ------------------------------------------- */
+
+/* Drop entries of draw queue `queue` whose vtable is not the emitter's or whose
+ * instance pointer is implausible. Returns how many; `base` is the image. */
+uint32_t bs_emitter_sanitize(const uint8_t *base, uint32_t queue);
 
 void bs_lod_start(uint8_t *trails, uint8_t *particles);
 /* One decision per second of p90 frame time; returns the level 0..2. */

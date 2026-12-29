@@ -544,6 +544,44 @@ static void test_real_blood(void) {
     bs_play_shutdown();
 }
 
+static void test_emitter_guard(void) {
+    uint8_t *base = calloc(1, 0x35c7000);
+    const uintptr_t vt = (uintptr_t)base + 0x356aa68;
+    static uintptr_t emitters[6][16], instance[2], inner;
+    static uint8_t entries[2 * 0x20];
+    static int16_t index[1] = { 1 };
+    static uintptr_t list[6];
+    instance[0] = (uintptr_t)&inner;
+    for (int i = 0; i < 6; i++) {
+        memset(emitters[i], 0, sizeof emitters[i]);
+        emitters[i][0] = vt;
+        emitters[i][0x70 / 8] = (uintptr_t)instance;
+        list[i] = (uintptr_t)emitters[i];
+    }
+    emitters[1][0x70 / 8] = 0x293874;       /* the crash's garbage instance */
+    emitters[2][0] = 0x1234;                /* freed and reused */
+    emitters[3][0x70 / 8] = 0;              /* no instance: the game skips it */
+    list[4] = 0x293874;                     /* not a pointer at all */
+    const uintptr_t list_at = (uintptr_t)list, entries_at = (uintptr_t)entries,
+                    index_at = (uintptr_t)index;
+    const int32_t n = 6, one = 1;
+    memcpy(entries + 0x20 + 0x10, &list_at, 8);
+    memcpy(entries + 0x20 + 0x1c, &n, 4);
+    uint8_t *used = base + 0x35c6b70 + 2 * 0x18, *types = base + 0x35c6ac8 + 2 * 0x18;
+    memcpy(used + 8, &index_at, 8);
+    memcpy(used + 0x14, &one, 4);
+    memcpy(types + 8, &entries_at, 8);
+    CHECK(bs_emitter_sanitize(base, 6) == 0);       /* out of range */
+    CHECK(bs_emitter_sanitize(base, 0) == 0);       /* empty queue */
+    CHECK(bs_emitter_sanitize(base, 2) == 3);
+    int32_t left;
+    memcpy(&left, entries + 0x20 + 0x1c, 4);
+    CHECK(left == 3 && list[0] == (uintptr_t)emitters[0] &&
+          list[1] == (uintptr_t)emitters[3] && list[2] == (uintptr_t)emitters[5]);
+    CHECK(bs_emitter_sanitize(base, 2) == 0);
+    free(base);
+}
+
 int main(void) {
     test_meter();
     test_governor();
@@ -557,6 +595,7 @@ int main(void) {
     test_pacing();
     test_fx();
     test_real_blood();
+    test_emitter_guard();
     printf("test_play: %s\n", failures ? "FAIL" : "PASS");
     return failures != 0;
 }

@@ -12,6 +12,7 @@ fail() { echo "FAIL: $*"; cat "$LOG"; exit 1; }
 ./test_perf
 ./test_play
 ./test_mesh
+./test_inst
 
 read -r HOT ADRP SITE GATE RENDER <<<"$(./test_target --offsets)"
 OFFSETS="$HOT:entry,$ADRP,$SITE"

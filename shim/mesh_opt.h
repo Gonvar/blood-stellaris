@@ -12,6 +12,8 @@
  *   BS_MESH_BATCH     1 = draw rigid groups sub-mesh first (B2); also
  *                     BS_MESH_SUBMESH_SORT=1
  *   BS_MESH_BATCH_MIN smallest group drawn sub-mesh first (4)
+ *   BS_MESH_INSTANCE  1 = draw identical rigid ships instanced (B3, mesh_inst.h)
+ *   BS_MESH_INSTANCE_MIN smallest group drawn instanced (8)
  *   BS_MESH_LOD       1 = drop small records when more than BS_MESH_LOD_MIN
  *                     are queued
  *   BS_MESH_LOD_RATIO bounding radius / camera distance to drop below (0.0018)
@@ -57,9 +59,9 @@ typedef struct {
 _Static_assert(sizeof(bs_mesh_queue) == 0x18, "queue layout");
 
 typedef struct {
-    bool sort, lod, census, batch;
+    bool sort, lod, census, batch, inst;
     float lod_px, lod_ratio, lod_max_r, height;   /* lod_ratio > 0 wins over lod_px */
-    uint32_t lod_min, max_draws, batch_min;
+    uint32_t lod_min, max_draws, batch_min, inst_min;
     /* An object is trusted only if its vtable lies in [image_lo, image_hi) and
      * has these methods in slots 0x60, 0x68 and 0x78. */
     uintptr_t image_lo, image_hi, sphere_fn, bounds_fn, queue_fn;
@@ -75,7 +77,8 @@ uint64_t bs_mesh_run(bs_mesh_queue *q, bs_mesh_render_fn orig, void *gfx,
 typedef struct {
     uint64_t frames, total_recs, max_recs, distinct_res, groups, grouped_frames,
         lod_culled, capped, unknown, cam_rejected, overflow, runs_in, runs_out,
-        anomalies, b2_frames, b2_calls, b2_draws, b2_runs, b2_recs, fallback_recs;
+        anomalies, b2_frames, b2_calls, b2_draws, b2_runs, b2_recs, fallback_recs,
+        b3_groups;
 } bs_mesh_stats;
 void bs_mesh_get_stats(bs_mesh_stats *out);
 void bs_mesh_reset_stats(void);

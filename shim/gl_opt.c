@@ -468,6 +468,83 @@ void bs_particle_update(void *system, const void *eye, const void *dir, double d
     bs_gl_update_orig(system, eye, dir, step);
 }
 
+/* ---- particle draw queue guard -------------------------------------------- */
+
+/* +0x2569d14(ctx, camera, queue) builds the vertices of every emitter queued
+ * for this view. Crash stellaris_20261230_001915: a queued emitter whose
+ * instance pointer (+0x70) read 0x293874 faulted in +0x29386e4. Who left it
+ * there is unknown, so the queue is checked before every draw. */
+#define EMIT_DRAW_OFFSET 0x2569d14ull
+#define EMIT_DRAW_LEN 0x100
+#define EMIT_DRAW_HASH 0xd4f324c15c66b9a0ull
+#define EMIT_VTABLE_OFFSET 0x356aa68ull
+#define EMIT_TYPES_OFFSET 0x35c6ac8ull      /* per queue: +8 entries, stride 0x20 */
+#define EMIT_USED_OFFSET 0x35c6b70ull       /* per queue: +8 int16 index, +0x14 count */
+#define EMIT_QUEUES 6
+#define EMIT_INSTANCE 0x70
+
+static struct { bool live; uint64_t frames, dropped; const uint8_t *base; } E;
+
+static bool heap_pointer(uintptr_t p) {
+    return p >= 0x100000000ull && p < 0x800000000000ull && !(p & 7);
+}
+
+static uintptr_t word_at(uintptr_t a) {
+    uintptr_t p;
+    memcpy(&p, (const void *)a, sizeof p);
+    return p;
+}
+
+static bool live_emitter(uintptr_t e, uintptr_t vtable) {
+    if (!heap_pointer(e) || word_at(e) != vtable) return false;
+    const uintptr_t inst = word_at(e + EMIT_INSTANCE);
+    return !inst || (heap_pointer(inst) && heap_pointer(word_at(inst)));
+}
+
+uint32_t bs_emitter_sanitize(const uint8_t *base, uint32_t queue) {
+    if (queue >= EMIT_QUEUES) return 0;
+    const uint8_t *used = base + EMIT_USED_OFFSET + queue * 0x18;
+    const uint8_t *types = base + EMIT_TYPES_OFFSET + queue * 0x18;
+    const uintptr_t index = word_at((uintptr_t)used + 8);
+    const uintptr_t entries = word_at((uintptr_t)types + 8);
+    int32_t n_used;
+    memcpy(&n_used, used + 0x14, sizeof n_used);
+    if (!index || !entries || n_used < 0 || n_used > 32767) return 0;
+    uint32_t dropped = 0;
+    for (int32_t i = 0; i < n_used; i++) {
+        int16_t t;
+        memcpy(&t, (const void *)(index + 2u * (unsigned)i), sizeof t);
+        if (t < 0) continue;
+        uint8_t *entry = (uint8_t *)(entries + 0x20u * (unsigned)t);
+        uintptr_t *list = (uintptr_t *)word_at((uintptr_t)entry + 0x10);
+        int32_t n;
+        memcpy(&n, entry + 0x1c, sizeof n);
+        if (!list || n <= 0 || n > 1 << 20) continue;
+        int32_t kept = 0;
+        for (int32_t k = 0; k < n; k++)
+            if (live_emitter(list[k], (uintptr_t)base + EMIT_VTABLE_OFFSET))
+                list[kept++] = list[k];
+        if (kept != n) {
+            memcpy(entry + 0x1c, &kept, sizeof kept);
+            dropped += (uint32_t)(n - kept);
+        }
+    }
+    return dropped;
+}
+
+typedef void (*emit_draw_fn)(void *ctx, void *camera, uint64_t queue);
+static emit_draw_fn emit_draw_orig;
+
+static void emit_draw(void *ctx, void *camera, uint64_t queue) {
+    const uint32_t dropped = bs_emitter_sanitize(E.base, (uint32_t)queue);
+    E.frames++;
+    if (dropped) {
+        if (!E.dropped) say("emitter_guard: dropped %u dead queued emitter(s)", dropped);
+        E.dropped += dropped;
+    }
+    emit_draw_orig(ctx, camera, queue);
+}
+
 /* ---- per frame ------------------------------------------------------------ */
 
 void bs_gl_frame(const bs_fps *fps, uint64_t now, bool paused) {
@@ -630,6 +707,13 @@ void bs_gl_setup(const bs_image_info *img, bs_gl_log_fn log) {
     if (S.orphan || S.ring) install_vbup(img);
     if (S.lod) install_lod(img);
     install_fx(img);
+    if (on("BS_EMITTER_GUARD")) {
+        static bs_hook guard;
+        E.base = img->base;
+        E.live = entry_patch(img, &guard, "emitter_guard", EMIT_DRAW_OFFSET,
+                             EMIT_DRAW_LEN, EMIT_DRAW_HASH, (void *)emit_draw,
+                             (void **)&emit_draw_orig);
+    }
     if (S.cursor)
         say("gl_opt cursor_dedup armed: installs at the first present (NSCursor %s)",
             cursor_method() ? "found" : "not loaded yet");
@@ -679,6 +763,9 @@ void bs_gl_log_stats(const char *why) {
         say("trail_thin(%s) k=%u drawn=%llu thinned=%llu", why, FX.trail_k,
             (unsigned long long)FX.st.trails_drawn,
             (unsigned long long)FX.st.trails_thinned);
+    if (E.live)
+        say("emitter_guard(%s) draws=%llu dropped=%llu", why, (unsigned long long)E.frames,
+            (unsigned long long)E.dropped);
     if (FX.half_live)
         say("half_rate_fx(%s) skipped_frames=%llu run_frames=%llu", why,
             (unsigned long long)FX.st.updates_skipped,

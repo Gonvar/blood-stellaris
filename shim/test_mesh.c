@@ -4,6 +4,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "mesh_inst.h"
 #include "mesh_opt.h"
 
 static int failures;
@@ -49,6 +50,7 @@ static void consume(void) {
             draws[ndraws].obj = (uint32_t)((const blob *)o - objects);
             draws[ndraws].sub = (uint32_t)j;
             draws[ndraws++].call = ncalls;
+            bs_inst_after_draw(4, 6, 0);
         }
     }
     ncalls++;
@@ -325,6 +327,82 @@ static void test_batch(void) {
     CHECK(t.b2_calls == 2 && ncalls == 2 && ndraws == 32 && restored(16));
 }
 
+/* Per sub-mesh settings shared by all objects unless a test changes them. */
+static _Alignas(16) uint8_t settings[2][8 * 0x38], setting_levels[2][0x18];
+static uint32_t inst_calls;
+static bool refuse_instancing;
+
+/* Stands in for the GL draw: the last sub-mesh drawn, for every other ship. */
+static bool fake_backend(uint32_t mode, int32_t count, const bs_mesh_rec *list, uint32_t n) {
+    CHECK(mode == 4 && count == 6);
+    if (refuse_instancing) return false;
+    inst_calls++;
+    for (uint32_t i = 1; i < n && ndraws < 4096; i++) {
+        draws[ndraws].obj = (uint32_t)((const blob *)list[i].object - objects);
+        draws[ndraws].sub = draws[ndraws - i].sub;
+        draws[ndraws++].call = ncalls;
+    }
+    return true;
+}
+
+static void fill_inst(uint32_t n) {
+    fill(n, 3, near_);
+    for (uint32_t i = 0; i < n; i++) {
+        putp(objects[i].raw, 0xc8, setting_levels[0]);
+        recs[i].m[12] = before[i].m[12] = (float)i;
+    }
+}
+
+static uint32_t times_drawn(uint32_t obj, uint32_t sub) {
+    uint32_t c = 0;
+    for (uint32_t i = 0; i < ndraws; i++) c += draws[i].obj == obj && draws[i].sub == sub;
+    return c;
+}
+
+static void test_instance(void) {
+    bs_inst_backend = fake_backend;
+    memset(settings, 0, sizeof settings);
+    for (int i = 0; i < 2; i++) putp(setting_levels[i], 8, settings[i]);
+    settings[1][0x14] = 9;                  /* another effect */
+    static float custom[3][16];
+    memset(custom, 0, sizeof custom);
+    custom[2][0] = 1.0f;
+    bs_mesh_cfg c = config(true, false, 0);
+    c.inst = true;
+    c.inst_min = 8;
+    for (int refuse = 0; refuse < 2; refuse++) {
+        refuse_instancing = refuse;
+        give_geometry(3, 2);
+        fill_inst(300);
+        putp(objects[0].raw, 0x70, &resources[0]);              /* skinned */
+        putp(objects[3].raw, 0xc8, setting_levels[1]);          /* other effect */
+        for (uint32_t i = 1; i < 300; i += 3) {                 /* custom: two values */
+            const int k = i % 2 ? 2 : 0;
+            putp(objects[i].raw, 0xb0, custom[k]);
+            objects[i].raw[0xb8] = sizeof custom[0];
+        }
+        /* Equal bytes in another allocation share the group. */
+        putp(objects[4].raw, 0xb0, custom[1]);
+        inst_calls = 0;
+        const bs_mesh_stats s = simulate_run(&c);
+        CHECK(restored(300) && !s.anomalies && ndraws == 600);
+        for (uint32_t i = 0; i < 300; i++)
+            CHECK(times_drawn(i, 0) == 1 && times_drawn(i, 1) == 1);
+        /* resource 0, resource 2, and resource 1 once per custom value */
+        CHECK(s.b3_groups == (refuse ? 0 : 4) && inst_calls == (refuse ? 0 : 8));
+        CHECK(s.fallback_recs == (refuse ? 296u : 2u));
+        CHECK(ncalls == 5);                 /* one per group, one for the rest */
+    }
+    refuse_instancing = false;
+    give_geometry(3, 1);                    /* small groups: ordinary path */
+    fill_inst(21);
+    CHECK(simulate_run(&c).b3_groups == 0 && ncalls == 1 && ndraws == 21);
+    fill_inst(96);                          /* with B2 behind it */
+    c.batch = true;
+    CHECK(simulate_run(&c).b3_groups == 3 && ndraws == 96);
+    bs_inst_backend = bs_inst_gl_draw;
+}
+
 static void test_speed(void) {
     bs_mesh_cfg c = config(true, false, 0);
     fill(4000, 40, near_);
@@ -343,6 +421,7 @@ int main(void) {
     test_grouping();
     test_lod();
     test_batch();
+    test_instance();
     test_speed();
     printf("test_mesh: %s\n", failures ? "FAIL" : "PASS");
     return failures != 0;
