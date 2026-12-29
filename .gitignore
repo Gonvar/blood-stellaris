@@ -1,0 +1,19 @@
+# Build artifacts & compiled binaries
+build/
+*.dylib
+*.so
+*.dll
+*.a
+*.o
+*.dSYM/
+shim/test_target
+blood-core/tests_c/smoke_test
+blood-core/.blood/
+
+# Local runtime logs & scratch
+*.log
+console_history.txt
+.DS_Store
+
+# Raw large CPU samples (keep summaries/reports in docs/)
+profiles/*.sample.txt
