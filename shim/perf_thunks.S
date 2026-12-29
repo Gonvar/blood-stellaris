@@ -1,0 +1,172 @@
+// Phase 2B assembly kernels (Stellaris v4.6.2 arm64).
+
+// ---- modifier value lookup, replaces game +0x1344638 ------------------------
+// int64 f(obj x0, table x1, uint32 id w2). Instruction-for-instruction the
+// game's function, except that the two linear id scans compare 8 ids per step.
+// Clobbers a subset of what AAPCS allows (x0, x8-x16, v16-v18, flags).
+//
+// table: +0x10 int32 ids[], +0x1c int32 count, +0x38 {int64 value, _}[]
+// obj:   +0x9c8 hash slots {u8 dist, key @4, value @8}, +0x9d4 mask, +0x9d8 u8
+
+// Find the first \key in int32 \keys[0..x8); x8 >= 1. Falls through if absent.
+.macro SCAN keys, key, idx, found
+    mov     \idx, #0
+    cmp     x8, #8
+    b.lo    2f
+    dup     v16.4s, \key
+1:  add     x16, \keys, \idx, lsl #2
+    ldp     q17, q18, [x16]
+    cmeq    v17.4s, v17.4s, v16.4s
+    cmeq    v18.4s, v18.4s, v16.4s
+    orr     v17.16b, v17.16b, v18.16b
+    umaxv   s17, v17.4s
+    fmov    w16, s17
+    cbnz    w16, 2f             // in this block: the scalar loop finds it
+    add     \idx, \idx, #8
+    add     x16, \idx, #8
+    cmp     x16, x8
+    b.ls    1b
+    cmp     \idx, x8
+    b.eq    3f
+2:  ldr     w16, [\keys, \idx, lsl #2]
+    cmp     w16, \key
+    b.eq    \found
+    add     \idx, \idx, #1
+    cmp     x8, \idx
+    b.ne    2b
+3:
+.endm
+
+.macro LOAD_DEFS reg
+    adrp    \reg, _bs_modscan_defs_slot@PAGE
+    ldr     \reg, [\reg, _bs_modscan_defs_slot@PAGEOFF]
+    ldr     \reg, [\reg]
+.endm
+
+    .text
+    .globl _bs_fast_modscan
+    .private_extern _bs_fast_modscan
+    .p2align 4
+_bs_fast_modscan:
+    ldr     w8, [x1, #0x1c]
+    cmp     w8, #1
+    b.lt    Lfirst_none
+    ldr     x10, [x1, #0x10]
+    SCAN    x10, w2, x9, Lfirst_found
+Lfirst_none:
+    mov     x9, #0
+    b       Lhash
+Lfirst_found:
+    and     x9, x9, #0xffffffff
+    LOAD_DEFS x10
+    mov     w11, #0x98
+    smaddl  x10, w2, w11, x10
+    ldr     x11, [x1, #0x38]
+    lsl     x9, x9, #4
+    ldr     x9, [x11, x9]
+    ldrb    w10, [x10, #0x90]
+    mov     w11, #0x86a0
+    movk    w11, #0x1, lsl #16
+    cmp     x9, x11
+    csel    x11, x9, x11, lo
+    cmp     x9, #0
+    csel    x11, xzr, x11, lt
+    tst     w10, #0x20
+    csel    x9, x9, x11, eq
+Lhash:
+    and     w10, w2, #0xff
+    mov     w11, #0x9dc5
+    movk    w11, #0x811c, lsl #16
+    eor     w10, w10, w11
+    mov     w11, #0x193
+    movk    w11, #0x100, lsl #16
+    mul     w10, w10, w11
+    ubfx    w12, w2, #8, #8
+    eor     w10, w10, w12
+    mul     w10, w10, w11
+    ubfx    w12, w2, #16, #8
+    eor     w10, w10, w12
+    mul     w10, w10, w11
+    eor     w10, w10, w2, lsr #24
+    mul     w10, w10, w11
+    ldr     w12, [x0, #0x9d4]
+    and     w11, w12, w10
+    ldr     x10, [x0, #0x9c8]
+    mov     w13, #12
+    smaddl  x11, w11, w13, x10
+    ldrb    w14, [x11]
+    cbz     w14, Ldefault_id
+    mov     w14, #1
+Lprobe:
+    ldr     w15, [x11, #0x4]
+    cmp     w15, w2
+    b.eq    Lslot
+    add     w14, w14, #1
+    ldrb    w15, [x11, #0xc]!
+    cmp     w15, w14, uxtb
+    b.hs    Lprobe
+    b       Ldefault_id
+Lslot:
+    ldrb    w13, [x0, #0x9d8]
+    add     w12, w12, w13
+    add     w12, w12, #1
+    sxtw    x12, w12
+    mov     w13, #12
+    madd    x10, x12, x13, x10
+    cmp     x11, x10
+    b.eq    Ldefault_id
+    ldr     w10, [x11, #0x8]
+    b       Lsecond
+Ldefault_id:
+    mov     w10, #0x25f
+Lsecond:
+    cmp     w8, #1
+    b.lt    Lsecond_none
+    ldr     x12, [x1, #0x10]
+    SCAN    x12, w10, x11, Lsecond_found
+Lsecond_none:
+    mov     x8, #0
+    add     x0, x8, x9
+    ret
+Lsecond_found:
+    and     x8, x11, #0xffffffff
+    LOAD_DEFS x11
+    mov     w12, #0x98
+    smaddl  x10, w10, w12, x11
+    ldr     x11, [x1, #0x38]
+    lsl     x8, x8, #4
+    ldr     x8, [x11, x8]
+    ldrb    w10, [x10, #0x90]
+    tbz     w10, #5, 4f
+    mov     w10, #0x86a0
+    movk    w10, #0x1, lsl #16
+    cmp     x8, x10
+    csel    x10, x8, x10, lo
+    cmp     x8, #0
+    csel    x8, xzr, x10, lt
+4:  add     x0, x8, x9
+    ret
+
+// ---- per-ship weapon loop prefetch, at the BL at game +0x7c8784 -------------
+// At that site x8 = ship pointer array, x22 = byte offset, x20 = end offset.
+// Only x9, x16, x17 and flags are touched: all dead at a call boundary, and the
+// callee (+0x12d8ce8) reads none of them. PRFM cannot fault.
+    .globl _bs_weapon_prefetch_thunk
+    .private_extern _bs_weapon_prefetch_thunk
+    .p2align 4
+_bs_weapon_prefetch_thunk:
+    adrp    x16, _bs_prefetch_calls@PAGE
+    ldr     x17, [x16, _bs_prefetch_calls@PAGEOFF]
+    add     x17, x17, #1                    // main thread only: plain counter
+    str     x17, [x16, _bs_prefetch_calls@PAGEOFF]
+    add     x9, x22, #64                    // 8 ships ahead
+    cmp     x9, x20
+    b.hs    1f
+    ldr     x9, [x8, x9]
+    prfm    pldl1keep, [x9]
+    prfm    pldl1keep, [x9, #0x558]
+    prfm    pldl1keep, [x9, #0xaa0]
+    prfm    pldl1keep, [x9, #0xb40]
+1:  adrp    x16, _bs_weapon_orig@PAGE
+    ldr     x16, [x16, _bs_weapon_orig@PAGEOFF]
+    br      x16

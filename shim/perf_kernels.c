@@ -1,0 +1,376 @@
+/*
+ * Phase 2B: see perf.h. Offsets are from the image base of Stellaris v4.6.2
+ * arm64 (UUID 7187791D-5227-3B7C-A4D1-E39760ED1DA2).
+ */
+#include <pthread.h>
+#include <pthread/qos.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "perf.h"
+
+#define COUNT(c) atomic_fetch_add_explicit(&(c), 1, memory_order_relaxed)
+#define LOAD(c) ((uint64_t)atomic_load_explicit(&(c), memory_order_relaxed))
+/* One M1 cache line each: workers bump these concurrently. */
+typedef struct { _Alignas(128) _Atomic uint64_t v; } counter;
+
+/* ---- sine core (+0x272efa4) ---------------------------------------------- */
+
+bs_sin_fn bs_sin_orig;
+
+/* Fixed point 1e5, 0..pi/2: the game's Taylor series without its overflow
+ * guards, none of which can trigger in this range. Negative x is huge here. */
+uint64_t bs_fast_sin(const int64_t *p) {
+    const uint64_t x = (uint64_t)*p;
+    if (__builtin_expect(x > 157081, 0)) return bs_sin_orig(p);
+    const uint64_t x2 = x * x / 100000, x3 = x2 * x / 100000;
+    const uint64_t x4 = x3 * x / 100000, x5 = x4 * x / 100000;
+    return x - x3 / 6 + x5 / 120;
+}
+
+/* ---- inlined integer square root ----------------------------------------- */
+
+/* Exact for 0 <= Xrn <= INT64_MAX. Clobbers x10, d16, flags. */
+void bs_sqrt_words(unsigned rn, unsigned rd, uint32_t out[BS_SQRT_WORDS]) {
+    out[0] = 0x9E620000u | (rn << 5) | 16;              /* scvtf  d16, Xn      */
+    out[1] = 0x1E61C000u | (16u << 5) | 16;             /* fsqrt  d16, d16     */
+    out[2] = 0x9E780000u | (16u << 5) | rd;             /* fcvtzs Xd, d16      */
+    out[3] = 0x9B007C00u | (rd << 16) | (rd << 5) | 10; /* mul    x10, Xd, Xd  */
+    out[4] = 0xEB00001Fu | (rn << 16) | (10u << 5);     /* cmp    x10, Xn      */
+    out[5] = 0x9A9FD7EAu;                               /* cset   x10, gt      */
+    out[6] = 0xCB000000u | (10u << 16) | (rd << 5) | rd;/* sub    Xd, Xd, x10  */
+    out[7] = out[8] = 0xD503201Fu;                      /* nop                 */
+}
+
+/*
+ * The five Newton loops in the ship movement kernel +0x12d79b8. Each entry is
+ * 13 game words: "mov res,n; cmp n,#2; b.lo end", the 9-word loop, and the
+ * instruction after it. Checked at every site: x10 is written before it is
+ * read on all paths out, the function never touches d16/v16, and the flags are
+ * dead.
+ */
+#define LOOP_N9_D8 0xd341fd2a, 0xaa0a03e8, 0x9aca0d2a, 0x8b08014a, 0xf100015f, \
+                   0x9a8aa54a, 0x9341fd4a, 0xeb08015f, 0x54ffff2b
+static const struct sqrt_site {
+    uint64_t offset;            /* of the first of the 13 words */
+    unsigned rn, rd;
+    uint32_t expect[13];
+} SQRT_SITES[] = {
+    { 0x12d7aa0, 9, 8,
+      { 0xaa0903e8, 0xf100093f, 0x54000143, LOOP_N9_D8, 0xb4000fe8 } },
+    { 0x12d7be4, 8, 9,
+      { 0xaa0803e9, 0xf100091f, 0x54000143,
+        0xd341fd0a, 0xaa0a03e9, 0x9aca0d0a, 0x8b09014a, 0xf100015f,
+        0x9a8aa54a, 0x9341fd4a, 0xeb09015f, 0x54ffff2b, 0xb4001149 } },
+    { 0x12d7c68, 9, 14,
+      { 0xaa0903ee, 0xf100093f, 0x54000143,
+        0xd341fd2a, 0xaa0a03ee, 0x9aca0d2a, 0x8b0e014a, 0xf100015f,
+        0x9a8aa54a, 0x9341fd4a, 0xeb0e015f, 0x54ffff2b, 0xeb0801df } },
+    { 0x12d8204, 9, 8,
+      { 0xaa0903e8, 0xf100093f, 0x54000143, LOOP_N9_D8, 0xb4000348 } },
+    { 0x12d85d8, 9, 8,
+      { 0xaa0903e8, 0xf100093f, 0x54000143, LOOP_N9_D8, 0xb40002a8 } },
+};
+
+/* ---- worker pool (+0x2795a94, BL at +0x27978a8) -------------------------- */
+
+bs_park_fn bs_park_orig;
+uint64_t bs_spin_ticks;
+bool bs_spin_only_in_tick;
+static counter g_spin_hits, g_spin_parks, g_qos_set, g_qos_failed, g_qos_other;
+
+static inline uint64_t cntvct(void) { return __builtin_arm_rsr64("cntvct_el0"); }
+
+/*
+ * slot+0x70: 0 running, 1 parked, 2 signalled. Spinning first is inside the
+ * game's own protocol: the waker stores 2 and only broadcasts if it saw 1, and
+ * the original park returns at once when it finds 2.
+ */
+void bs_worker_park(uint8_t *slot) {
+    if (bs_spin_ticks &&
+        (!bs_spin_only_in_tick ||
+         atomic_load_explicit(&bs_tick_depth, memory_order_relaxed) > 0)) {
+        const uint64_t end = cntvct() + bs_spin_ticks;
+        bool hit;
+        while (!(hit = __atomic_load_n(slot + 0x70, __ATOMIC_ACQUIRE) == 2) &&
+               cntvct() < end)
+            __builtin_arm_yield();
+        if (hit) COUNT(g_spin_hits.v);
+        else COUNT(g_spin_parks.v);
+    }
+    bs_park_orig(slot);
+}
+
+void bs_worker_counts(uint64_t *spin_hits, uint64_t *spin_parks) {
+    *spin_hits = LOAD(g_spin_hits.v);
+    *spin_parks = LOAD(g_spin_parks.v);
+}
+
+/* Replaces the call to an empty per-thread setup function; x0 passes through. */
+static uint64_t worker_init_hook(uint64_t arg) {
+    char name[64] = "";
+    pthread_getname_np(pthread_self(), name, sizeof name);
+    if (strncmp(name, "Task_", 5) != 0) COUNT(g_qos_other.v);
+    else if (pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0)
+        COUNT(g_qos_set.v);
+    else COUNT(g_qos_failed.v);
+    return arg;
+}
+
+/* ---- tick epoch (+0x7c6a5c) and GetOpinion (+0x27f374) ------------------- */
+
+bs_tick_fn bs_tick_orig;
+_Atomic uint64_t bs_sim_tick;
+_Atomic int bs_tick_depth;
+
+uint64_t bs_tick(void *state, void *cmd) {
+    atomic_fetch_add_explicit(&bs_sim_tick, 1, memory_order_acq_rel);
+    atomic_fetch_add_explicit(&bs_tick_depth, 1, memory_order_acq_rel);
+    const uint64_t r = bs_tick_orig(state, cmd);
+    atomic_fetch_sub_explicit(&bs_tick_depth, 1, memory_order_acq_rel);
+    return r;
+}
+
+#define OPINION_BITS 16
+#define COUNTRY_ID_OFFSET 0x20
+bs_opinion_fn bs_opinion_orig;
+/* entry = epoch:20 | country_a:12 | country_b:12 | opinion:20 (signed) */
+static _Atomic uint64_t g_opinion[1u << OPINION_BITS];
+static counter g_op_hits, g_op_misses, g_op_bypass;
+
+/*
+ * Entries are only used while a tick runs and only within that tick, so a
+ * paused game, a freshly loaded save and commands between ticks never see one.
+ * Changes to an opinion within one tick are not noticed.
+ */
+uint64_t bs_get_opinion(void *self, void *other, void *breakdown) {
+    if (breakdown || !self || !other ||
+        atomic_load_explicit(&bs_tick_depth, memory_order_acquire) <= 0)
+        goto bypass;
+    const uint64_t tick = atomic_load_explicit(&bs_sim_tick, memory_order_acquire);
+    const uint64_t epoch = tick & 0xFFFFF;
+    uint32_t a, b;
+    memcpy(&a, (const uint8_t *)self + COUNTRY_ID_OFFSET, 4);
+    memcpy(&b, (const uint8_t *)other + COUNTRY_ID_OFFSET, 4);
+    if (!epoch || a >= 4096 || b >= 4096) goto bypass;
+
+    const uint64_t key = epoch << 44 | (uint64_t)a << 32 | (uint64_t)b << 20;
+    _Atomic uint64_t *slot =
+        &g_opinion[((a << 12 | b) * 0x9E3779B1u) >> (32 - OPINION_BITS)];
+    const uint64_t e = atomic_load_explicit(slot, memory_order_relaxed);
+    if ((e & ~0xFFFFFull) == key) {
+        COUNT(g_op_hits.v);
+        return (uint32_t)((int32_t)((uint32_t)e << 12) >> 12);
+    }
+    const uint64_t r = bs_opinion_orig(self, other, breakdown);
+    const int32_t v = (int32_t)r;           /* the game returns an int in w0 */
+    if (v < -(1 << 19) || v >= (1 << 19)) {
+        COUNT(g_op_bypass.v);
+        return r;
+    }
+    atomic_store_explicit(slot, key | ((uint32_t)v & 0xFFFFF), memory_order_relaxed);
+    COUNT(g_op_misses.v);
+    return r;
+bypass:
+    COUNT(g_op_bypass.v);
+    return bs_opinion_orig(self, other, breakdown);
+}
+
+void bs_opinion_counts(uint64_t *hits, uint64_t *misses, uint64_t *bypasses) {
+    *hits = LOAD(g_op_hits.v);
+    *misses = LOAD(g_op_misses.v);
+    *bypasses = LOAD(g_op_bypass.v);
+}
+
+/* ---- globals used by perf_thunks.S --------------------------------------- */
+
+#define MODSCAN_DEFS_OFFSET 0x35a9a88ull
+const uint64_t *bs_modscan_defs_slot;
+void *bs_weapon_orig;
+uint64_t bs_prefetch_calls;
+
+/* ---- installation -------------------------------------------------------- */
+
+static struct {
+    bs_perf_log_fn log;
+    const bs_image_info *img;
+    unsigned requested, installed;
+    bool worker, fast_sin, fast_sqrt, modscan, prefetch, opinion, tick;
+} P;
+
+__attribute__((format(printf, 1, 2)))
+static void say(const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (P.log) P.log(buf);
+}
+
+static uint8_t *at(uint64_t offset) { return (uint8_t *)P.img->base + offset; }
+
+/* FNV-1a of the game bytes, so no game code has to be stored here. */
+static bool bytes_match(uint64_t offset, size_t len, uint64_t want) {
+    const uintptr_t a = (uintptr_t)at(offset);
+    if (a < P.img->text_start || a + len > P.img->text_end) return false;
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (size_t i = 0; i < len; i++) h = (h ^ ((const uint8_t *)a)[i]) * 0x100000001b3ull;
+    return h == want;
+}
+
+static bool report(const char *name, uint64_t offset, bs_hook_status rc) {
+    if (rc != BS_HOOK_OK) {
+        say("perf %s@0x%llx NOT installed: %s", name, (unsigned long long)offset,
+            bs_hook_strerror(rc));
+        return false;
+    }
+    P.installed++;
+    say("perf %s@0x%llx verified and installed", name, (unsigned long long)offset);
+    return true;
+}
+
+static bool refuse(const char *name, uint64_t offset) {
+    say("perf %s@0x%llx refused: game bytes differ from the verified build", name,
+        (unsigned long long)offset);
+    return false;
+}
+
+static bool entry_patch(const char *name, uint64_t offset, size_t len, uint64_t hash,
+                        void *replacement, void **orig) {
+    static bs_hook hooks[8];
+    static unsigned n;
+    P.requested++;
+    if (n == 8 || !bytes_match(offset, len, hash)) return refuse(name, offset);
+    return report(name, offset,
+                  bs_hook_install_entry(&hooks[n++], at(offset), replacement, orig,
+                                        P.img->text_end));
+}
+
+static bool call_patch(const char *name, uint64_t offset, void *replacement,
+                       void **orig) {
+    static bs_hook hooks[4];
+    static unsigned n;
+    if (n == 4) return refuse(name, offset);
+    return report(name, offset,
+                  bs_hook_install_call(&hooks[n++], at(offset), replacement, orig));
+}
+
+static void install_sqrt(const struct sqrt_site *s) {
+    P.requested++;
+    const uint64_t loop = s->offset + 12;
+    const uintptr_t a = (uintptr_t)at(s->offset);
+    if (a < P.img->text_start || a + sizeof s->expect > P.img->text_end ||
+        memcmp((const void *)a, s->expect, sizeof s->expect)) {
+        refuse("fast_sqrt", loop);
+        return;
+    }
+    uint32_t words[BS_SQRT_WORDS];
+    bs_sqrt_words(s->rn, s->rd, words);
+    if (report("fast_sqrt", loop,
+               bs_patch_words((uint32_t *)at(loop), words, BS_SQRT_WORDS,
+                              P.img->text_start, P.img->text_end)))
+        P.fast_sqrt = true;
+}
+
+static bool on(const char *name, bool fallback) {
+    const char *v = getenv(name);
+    return v && *v ? strcmp(v, "1") == 0 : fallback;
+}
+
+void bs_perf_setup(const bs_image_info *img, bs_perf_log_fn log) {
+    P.img = img;
+    P.log = log;
+    const bool worker = on("BS_WORKER_OPT", false), math = on("BS_FAST_MATH", false);
+    const bool prefetch = on("BS_PREFETCH", false), opinion = on("BS_OPINION_CACHE", false);
+
+    if (worker || opinion)
+        P.tick = entry_patch("sim_tick", 0x7c6a5c, 0x40, 0x7dc67c38fc3004b6ull,
+                             (void *)bs_tick, (void **)&bs_tick_orig);
+
+    if (worker) {
+        const char *us_env = getenv("BS_WORKER_SPIN_US");
+        long us = us_env && *us_env ? strtol(us_env, NULL, 10) : 50;
+        if (us < 0 || us > 1000) us = 50;
+        bs_spin_ticks = (uint64_t)us * __builtin_arm_rsr64("cntfrq_el0") / 1000000u;
+        bs_spin_only_in_tick = P.tick;
+        P.worker = entry_patch("worker_park", 0x2795a94, 0x80, 0x21a37ddebfea3542ull,
+                               (void *)bs_worker_park, (void **)&bs_park_orig);
+        static void *init_orig;
+        P.requested++;
+        if (!bytes_match(0x2797888, 0x78, 0xff8124420109256aull) ||
+            !bytes_match(0x279c6b4, 4, 0x2fe42bc03800fb45ull))   /* a lone RET */
+            refuse("worker_qos", 0x27978a8);
+        else
+            P.worker |= call_patch("worker_qos", 0x27978a8, (void *)worker_init_hook,
+                                   &init_orig);
+        say("perf worker spin_us=%ld only_in_tick=%d", us, bs_spin_only_in_tick);
+    }
+
+    if (math && on("BS_FAST_SIN", true))
+        P.fast_sin = entry_patch("fast_sin", 0x272efa4, 0x150, 0x817dda010dbb5602ull,
+                                 (void *)bs_fast_sin, (void **)&bs_sin_orig);
+    if (math && on("BS_FAST_SQRT", true))
+        for (size_t i = 0; i < sizeof SQRT_SITES / sizeof *SQRT_SITES; i++)
+            install_sqrt(&SQRT_SITES[i]);
+    if (math && on("BS_FAST_MODSCAN", true)) {
+        static void *unused;
+        bs_modscan_defs_slot = (const uint64_t *)(const void *)at(MODSCAN_DEFS_OFFSET);
+        P.modscan = entry_patch("fast_modscan", 0x1344638, 0x1cc, 0xb150241957bced32ull,
+                                (void *)bs_fast_modscan, &unused);
+    }
+
+    if (prefetch) {
+        P.requested++;
+        if (!bytes_match(0x7c8770, 0x1c, 0x4acbe653d4d83ee1ull) ||
+            !bytes_match(0x12d8ce8, 0x40, 0x5ef7ea6f294c36fbull))
+            refuse("weapon_prefetch", 0x7c8784);
+        else
+            P.prefetch = call_patch("weapon_prefetch", 0x7c8784,
+                                    (void *)bs_weapon_prefetch_thunk, &bs_weapon_orig);
+    }
+
+    if (opinion) {
+        if (!P.tick) {
+            P.requested++;
+            say("perf opinion_cache refused: needs the sim_tick hook");
+        } else {
+            P.opinion = entry_patch("opinion_cache", 0x27f374, 0xbc,
+                                    0x61d8cb5eaefa827full, (void *)bs_get_opinion,
+                                    (void **)&bs_opinion_orig);
+        }
+    }
+    if (P.requested)
+        say("perf: %u/%u patches installed", P.installed, P.requested);
+}
+
+void bs_perf_counts(unsigned *requested, unsigned *installed) {
+    *requested = P.requested;
+    *installed = P.installed;
+}
+
+void bs_perf_log_stats(const char *why) {
+    if (!P.installed) return;
+    if (P.tick)
+        say("stats(%s) perf sim_ticks=%llu", why, (unsigned long long)LOAD(bs_sim_tick));
+    if (P.worker)
+        say("stats(%s) perf worker spin_hits=%llu spin_parks=%llu qos_threads_set=%llu "
+            "qos_failed=%llu qos_not_task=%llu", why,
+            (unsigned long long)LOAD(g_spin_hits.v),
+            (unsigned long long)LOAD(g_spin_parks.v),
+            (unsigned long long)LOAD(g_qos_set.v),
+            (unsigned long long)LOAD(g_qos_failed.v),
+            (unsigned long long)LOAD(g_qos_other.v));
+    if (P.prefetch)
+        say("stats(%s) perf prefetch calls=%llu", why,
+            (unsigned long long)bs_prefetch_calls);
+    if (P.opinion) {
+        uint64_t h, m, b;
+        bs_opinion_counts(&h, &m, &b);
+        say("stats(%s) perf opinion_cache hits=%llu misses=%llu bypasses=%llu "
+            "hit_rate=%.1f%%", why, (unsigned long long)h, (unsigned long long)m,
+            (unsigned long long)b, h + m ? 100.0 * (double)h / (double)(h + m) : 0.0);
+    }
+}

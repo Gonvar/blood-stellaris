@@ -19,6 +19,8 @@
  *                    adds the Render hook. SIGTERM then logs stats and _exits
  *   BS_AUTO_CMD_FRAMES    in-game frames before firing (default 120)
  *   BS_AUTO_CMD_DELAY_MS  and at least this long after the first (default 5000)
+ *   BS_WORKER_OPT, BS_FAST_MATH, BS_PREFETCH, BS_OPINION_CACHE
+ *                    opt-in performance patches, see perf.h
  */
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -35,6 +37,7 @@
 #include <unistd.h>
 
 #include "arm64_hook.h"
+#include "perf.h"
 
 /* ------------------------------------------------------------------------
  * HOOK TABLE - offsets from docs/re_hotspots.md. BS_HOOK_OFFSET replaces it.
@@ -194,8 +197,11 @@ static void cool_down(uint64_t ns) {
     g_gate_next_ticks = ticks_now() + ns * g_cnt_hz / 1000000000ull;
 }
 
+static void perf_log(const char *line) { logf_("%s", line); }
+
 static void log_stats(const char *why) {
     static const char *const modes[] = { "off", "probe", "active" };
+    bs_perf_log_stats(why);
     for (unsigned i = 0; i < G.nslots; i++) {
         hook_slot *s = &G.slots[i];
         if (!s->hook.installed) continue;
@@ -686,6 +692,14 @@ static void setup(void) {
 
     setup_auto_cmd(&img);
 
+    /* The patches keep a pointer to the image info. */
+    static bs_image_info perf_img;
+    perf_img = img;
+    bs_perf_setup(&perf_img, perf_log);
+    unsigned requested, installed;
+    bs_perf_counts(&requested, &installed);
+    G.armed |= installed > 0;
+
     const char *offsets = getenv("BS_HOOK_OFFSET");
     if (offsets && *offsets) {
         if (!parse_offsets(offsets)) {
@@ -712,10 +726,12 @@ static void shim_init(void) {
     setup();
     /* A dry run must never reach main(), whatever setup() decided. */
     if (env_flag("BS_DRY_RUN")) {
-        unsigned ok = 0;
+        unsigned ok = 0, requested, installed;
         for (unsigned i = 0; i < G.nslots; i++) ok += G.slots[i].hook.installed;
-        logf_("dry run: %u/%u hooks installed; exiting before main()", ok, G.nslots);
-        _exit(G.nslots && ok == G.nslots ? 0 : 3);
+        bs_perf_counts(&requested, &installed);
+        logf_("dry run: %u/%u hooks installed, %u/%u perf patches; exiting before main()",
+              ok, G.nslots, installed, requested);
+        _exit(G.nslots && ok == G.nslots && installed == requested ? 0 : 3);
     }
 }
 

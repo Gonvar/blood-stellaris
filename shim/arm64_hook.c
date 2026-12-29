@@ -272,11 +272,14 @@ static bool seal_stub(void *stub, size_t len) {
 
 static void free_stub(void *stub) { munmap(stub, (size_t)getpagesize()); }
 
+#define PATCH_MAX_BYTES 64
+
 static bs_hook_status patch_code(uint8_t *dst, const uint8_t *bytes, size_t len) {
     const uintptr_t page = (uintptr_t)getpagesize();
     const mach_vm_address_t start = (uintptr_t)dst & ~(page - 1);
     const mach_vm_size_t size = (((uintptr_t)dst + len + page - 1) & ~(page - 1)) - start;
-    uint8_t saved[16];
+    uint8_t saved[PATCH_MAX_BYTES];
+    if (len > sizeof saved) return BS_HOOK_E_ARG;
     memcpy(saved, dst, len);
 
     /* The page loses execute permission while writable: it must not be ours. */
@@ -393,6 +396,24 @@ bs_hook_status bs_hook_install_call(bs_hook *h, void *bl_site, void *replacement
 
     const uint32_t patch = enc_b(site, (uintptr_t)veneer, true);
     return commit(h, &patch, 4);
+}
+
+bs_hook_status bs_patch_words(uint32_t *dst, const uint32_t *words, size_t n,
+                              uintptr_t code_start, uintptr_t code_end) {
+    if (!dst || !words || !n || n * 4 > PATCH_MAX_BYTES || ((uintptr_t)dst & 3))
+        return BS_HOOK_E_ARG;
+    const uintptr_t lo = (uintptr_t)dst, hi = lo + n * 4;
+    const uintptr_t window = 8192 * 4;
+    const uintptr_t from = lo - code_start > window ? lo - window : code_start;
+    const uintptr_t to = code_end - hi > window ? hi + window : code_end;
+    for (uintptr_t pc = from; pc + 4 <= to; pc += 4) {
+        uint64_t target;
+        if (pc >= lo && pc < hi) continue;
+        if (local_branch_target(*(const uint32_t *)pc, pc, &target) &&
+            target > lo && target < hi)
+            return BS_HOOK_E_BRANCH_IN;
+    }
+    return patch_code((uint8_t *)dst, (const uint8_t *)words, n * 4);
 }
 
 bs_hook_status bs_hook_remove(bs_hook *h) {

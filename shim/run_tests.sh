@@ -9,6 +9,7 @@ trap 'rm -f "$LOG"' EXIT
 fail() { echo "FAIL: $*"; cat "$LOG"; exit 1; }
 
 ./test_hook
+./test_perf
 
 read -r HOT ADRP SITE GATE RENDER <<<"$(./test_target --offsets)"
 OFFSETS="$HOT:entry,$ADRP,$SITE"
@@ -55,6 +56,16 @@ for m in probe active; do
 done
 BS_STUB_TRAP=1 BS_OUTER_RENDER_HZ=10 run active "$STUB" "render probe" ||
     fail "trapping Blood must not skip renders"
+OFFSETS="$all"
+
+OFFSETS="$HOT:entry"
+# Perf patches must refuse a binary whose bytes differ (the test target).
+rc=0
+BS_DRY_RUN=1 BS_WORKER_OPT=1 BS_FAST_MATH=1 BS_PREFETCH=1 BS_OPINION_CACHE=1 \
+    run probe "$STUB" >/dev/null || rc=$?
+[ "$rc" = 3 ] || fail "perf: dry run must report refused patches (rc=$rc)"
+grep -q 'perf: 0/' "$LOG" || fail "perf: something was patched"
+! grep -q 'verified and installed' "$LOG" || fail "perf: patched a foreign binary"
 OFFSETS="$all"
 
 # Dry run: patches, then exits before main() prints anything.

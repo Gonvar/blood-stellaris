@@ -66,6 +66,13 @@ bs_hook_status bs_hook_install_entry(bs_hook *h, void *target, void *replacement
 bs_hook_status bs_hook_install_call(bs_hook *h, void *bl_site, void *replacement,
                                     void **original_out);
 
+/*
+ * Overwrite up to 16 instructions in place (the caller has verified the old
+ * ones). Refuses if a branch from outside the range lands inside it.
+ */
+bs_hook_status bs_patch_words(uint32_t *dst, const uint32_t *words, size_t n,
+                              uintptr_t code_start, uintptr_t code_end);
+
 /* Restore the original bytes. The stub stays mapped (a thread may be in it). */
 bs_hook_status bs_hook_remove(bs_hook *h);
 
