@@ -1,9 +1,14 @@
 /* Unit tests for the Phase 2C FPS meter and warp governor. */
 #include <dlfcn.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "fps_meter.h"
+#include "gl_opt.h"
 #include "perf.h"
 #include "play.h"
 
@@ -40,11 +45,12 @@ static void test_meter(void) {
 /* A fake idler and a fake Blood that records what the shim measured. */
 static uint8_t idler[0x600];
 static uint64_t seen_tick, seen_frame;
-static uint32_t seen_flags, answer = 5;
+static uint32_t seen_flags, updates, answer = 5;
 static uint64_t f_init(uint32_t a, uint32_t b, uint32_t c) { (void)a; (void)b; (void)c; return 7; }
 static uint32_t f_update(uint64_t h, uint64_t tick, uint64_t frame, uint32_t max,
                          uint32_t paused, uint32_t single) {
     (void)h;
+    updates++;
     seen_tick = tick;
     seen_frame = frame;
     seen_flags = max << 2 | paused << 1 | single;
@@ -77,8 +83,19 @@ static void test_governor(void) {
     CHECK(tpt == 5 && seen_flags == 5);
     CHECK(seen_tick > 2990000 && seen_tick < 3010000);
     CHECK(seen_frame > 3990000 && seen_frame < 4010000);
-    bs_gov_before_turn(idler, now += MS);   /* no ticks: keep the batch */
-    CHECK(tpt == 5);
+    updates = 0;
+    bs_gov_before_turn(idler, now += 30 * MS);  /* no ticks: keep the batch */
+    CHECK(tpt == 5 && updates == 0);
+    sim(1, 3 * MS);                             /* ...and keep their time */
+    bs_gov_before_turn(idler, now += 5 * MS);
+    CHECK(updates == 1 && seen_frame > 31990000 && seen_frame < 32010000);
+    set_state(4, 1, 0);                         /* a long pause is in no sample */
+    bs_gov_before_turn(idler, now += MS);
+    set_state(4, 0, 0);
+    bs_gov_before_turn(idler, now += 8 * HZ);
+    sim(2, 3 * MS);
+    bs_gov_before_turn(idler, now += 10 * MS);
+    CHECK(seen_frame > 3990000 && seen_frame < 4010000);
     set_state(2, 0, 0);
     bs_gov_before_turn(idler, now += MS);
     CHECK(tpt == 1 && seen_flags == 1);     /* slower speed: stock at once */
@@ -89,6 +106,7 @@ static void test_governor(void) {
     bs_gov_before_turn(idler, now += MS);
     CHECK(tpt == 1 && seen_flags == 4);     /* multiplayer never warps */
     set_state(4, 0, 0);
+    bs_gov_before_turn(idler, now += MS);   /* primes the next sample */
     answer = 0;                             /* Blood's trap sentinel */
     tpt = 9;
     sim(2, MS);
@@ -99,6 +117,125 @@ static void test_governor(void) {
     bs_gov_before_turn(idler, now += 5 * MS);
     CHECK(tpt == 30);                       /* stays off after a trap */
     bs_play_shutdown();
+}
+
+/* ---- gl_opt ------------------------------------------------------------- */
+
+static struct { uint32_t bound, gen_next, deleted; intptr_t size; int datas, origs; } GLF;
+static void f_bind(uint32_t target, uint32_t name) { CHECK(target == 0x8892); GLF.bound = name; }
+static void f_data(uint32_t target, intptr_t size, const void *p, uint32_t usage) {
+    CHECK(target == 0x8892 && !p && usage == 0x88E0);
+    GLF.size = size;
+    GLF.datas++;
+}
+static void f_gen(int32_t n, uint32_t *out) { for (int i = 0; i < n; i++) out[i] = ++GLF.gen_next; }
+static void f_del(int32_t n, uint32_t *names) { (void)names; GLF.deleted += (uint32_t)n; }
+static void f_vbup(void *dev, bs_vb *vb, const void **datas, const int32_t *counts, int n) {
+    (void)dev; (void)vb; (void)datas; (void)counts; (void)n;
+    GLF.origs++;
+}
+
+static void put(uint8_t *base, size_t off, const void *p) { memcpy(base + off, &p, sizeof p); }
+
+static void upload(bs_vb *vb, int32_t c0, int32_t c1) {
+    const int32_t counts[2] = { c0, c1 };
+    bs_gl_vbup(NULL, vb, NULL, counts, 2);
+}
+
+static void test_orphan(void) {
+    uint8_t *base = calloc(1, 0x3610000);
+    CHECK(base != NULL);
+    static bs_vb trail = { 32, 1000, 500 }, part = { 64, 100000, 600 },
+                 other = { 16, 1000, 700 }, huge = { 16, 100000, 800 };
+    void *p;
+    p = &trail; put(base, 0x35f90d8, p);
+    p = &part;  put(base, 0x36005f0, p);
+    put(base, 0x3604710, (void *)f_bind);
+    put(base, 0x3604718, (void *)f_data);
+    put(base, 0x3604728, (void *)f_del);
+    put(base, 0x3604730, (void *)f_gen);
+    bs_gl_vbup_orig = f_vbup;
+
+    bs_gl_vbup_config(base, true, false, false);
+    upload(&trail, 10, 5);                      /* small: the whole store */
+    CHECK(GLF.size == 32000 && GLF.bound == 500 && GLF.datas == 1);
+    upload(&part, 10, 5);                       /* large: only what is written */
+    CHECK(GLF.size == 15 * 64 && GLF.bound == 600 && GLF.datas == 2);
+    upload(&part, 0, 0);
+    upload(&other, 10, 0);                      /* untracked: untouched */
+    CHECK(GLF.datas == 2 && GLF.origs == 4);
+    bs_gl_vbup_config(base, true, true, false);
+    upload(&other, 10, 0);
+    upload(&huge, 10, 0);                       /* over the ORPHAN_ALL limit */
+    CHECK(GLF.datas == 3 && GLF.size == 16000 && GLF.bound == 700);
+    bs_gl_stats s;
+    bs_gl_get_stats(&s);
+    CHECK(s.orphan_calls == 3 && s.trail_calls == 1 && s.particle_calls == 2);
+    CHECK(s.other_calls == 3 && s.trail_cap_bytes == 32000 && s.particle_cap_bytes == 6400000);
+
+    bs_gl_vbup_config(base, false, false, true);
+    GLF.datas = 0;
+    GLF.gen_next = 1000;
+    for (int i = 1; i <= 32; i++) {             /* 500, 1001..1015, then again */
+        upload(&trail, 1, 0);
+        CHECK(trail.name == (i % 16 ? 1000u + (uint32_t)(i % 16) : 500u));
+    }
+    CHECK(GLF.datas == 15);                     /* each new name sized once */
+    trail.name = 2000;                          /* the engine re-created the VB */
+    upload(&trail, 1, 0);
+    CHECK(GLF.deleted == 15 && trail.name > 1015 && trail.name != 2000);
+    free(base);
+}
+
+/* A stand-in NSCursor: the test does not link AppKit. */
+static int cursor_sets;
+static void fake_set(id self, SEL cmd) { (void)self; (void)cmd; cursor_sets++; }
+
+static void test_cursor(void) {
+    CHECK(!bs_cursor_install());
+    Class root = objc_getClass("NSObject");
+    Class cls = objc_allocateClassPair(root, "NSCursor", 0);
+    CHECK(cls != NULL);
+    class_addMethod(cls, sel_registerName("set"), (IMP)fake_set, "v@:");
+    objc_registerClassPair(cls);
+    CHECK(bs_cursor_install() && bs_cursor_install());
+    id a = class_createInstance(cls, 0), b = class_createInstance(cls, 0);
+    void (*send)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
+    const SEL set = sel_registerName("set");
+    send(a, set);
+    send(a, set);
+    send(b, set);
+    send(a, set);
+    CHECK(cursor_sets == 3);
+    usleep(110000);
+    send(a, set);
+    uint64_t passed, deduped;
+    bs_cursor_counts(&passed, &deduped);
+    CHECK(cursor_sets == 4 && passed == 4 && deduped == 1);
+}
+
+static void test_lod(void) {
+    static bs_fps m;
+    double p90;
+    bs_fps_init(&m, HZ);
+    uint64_t t = 1;
+    bs_fps_frame(&m, t);
+    for (int i = 0; i < 40; i++) bs_fps_frame(&m, t += 20 * MS);
+    CHECK(!bs_fps_window_p90(&m, HZ, &p90));    /* only 0.8 s so far */
+    for (int i = 0; i < 100; i++) bs_fps_frame(&m, t += 10 * MS);
+    CHECK(bs_fps_window_p90(&m, HZ, &p90) && NEAR(p90, 10));
+
+    static uint8_t trails = 1, particles = 1;
+    bs_lod_start(&trails, &particles);
+    CHECK(bs_lod_step(20) == 1 && !trails && particles);
+    CHECK(bs_lod_step(20) == 2 && !particles);
+    CHECK(bs_lod_step(20) == 2);
+    CHECK(bs_lod_step(10) == 2 && bs_lod_step(10) == 2 && bs_lod_step(16) == 2);
+    CHECK(bs_lod_step(10) == 2 && bs_lod_step(10) == 2);
+    CHECK(bs_lod_step(10) == 1 && particles && !trails);
+    bs_lod_step(20);
+    bs_gl_restore();
+    CHECK(trails == 1 && particles == 1);
 }
 
 static void test_real_blood(void) {
@@ -140,6 +277,9 @@ static void test_real_blood(void) {
 int main(void) {
     test_meter();
     test_governor();
+    test_orphan();
+    test_cursor();
+    test_lod();
     test_real_blood();
     printf("test_play: %s\n", failures ? "FAIL" : "PASS");
     return failures != 0;

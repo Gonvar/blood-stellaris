@@ -13,6 +13,9 @@ usage: auto_bench.sh [--save TITLE] [--mode probe|active|turbo] [--hz N]
                      [--phase2|--worker-opt|--fast-math|--prefetch|--opinion-cache]
                      [--target-fps N] [--warp-min N] [--warp-max N]
                      [--coalesce-events] [--no-vsync] [--play60]
+                     [--gl-orphan|--no-gl-orphan] [--gl-vbo-ring]
+                     [--no-target-copy|--target-copy]
+                     [--cursor-dedup|--no-cursor-dedup] [--adaptive-lod] [--threads N]
   --save PATH      save to load, relative to the user dir (.sav optional)
   --mode M         probe (vanilla behaviour, default) | active | turbo
   --hz N           mid-tick render rate (launcher default if omitted)
@@ -38,9 +41,11 @@ mode=probe hz="" outer="" cmd="observe;one_year" profile="" limit=180 kill_exist
 fps_secs="" setup_only=0 wait_secs=30 extra=()
 while [ $# -gt 0 ]; do
     case "$1" in
-        --phase2|--worker-opt|--fast-math|--prefetch|--opinion-cache|--coalesce-events|--no-vsync|--play60)
+        --phase2|--worker-opt|--fast-math|--prefetch|--opinion-cache|--coalesce-events|--no-vsync|--play60|\
+        --gl-orphan|--no-gl-orphan|--gl-vbo-ring|--no-target-copy|--target-copy|\
+        --cursor-dedup|--no-cursor-dedup|--adaptive-lod)
             extra+=("$1") ;;
-        --target-fps|--warp-min|--warp-max)
+        --target-fps|--warp-min|--warp-max|--threads)
             [ $# -ge 2 ] || { usage >&2; exit 2; }
             extra+=("$1" "$2")
             shift ;;
@@ -228,5 +233,5 @@ fi
 echo "--- counters when the command fired"
 new_log | grep -E 'stats\(auto_cmd\)' | sed 's/^.*] /  /' || true
 echo "--- counters at exit"
-new_log | grep -E '(stats|fps|warp)\(exit\)' | sed 's/^.*] /  /' ||
+new_log | grep -E '(stats|fps|warp|gl_opt|cursor)\(exit\)' | sed 's/^.*] /  /' ||
     { echo "  (no exit stats; last periodic:)"; new_log | grep 'stats(periodic)' | tail -n 5; }

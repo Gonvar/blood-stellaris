@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "fps_meter.h"
+#include "gl_opt.h"
 #include "perf.h"
 #include "play.h"
 
@@ -63,6 +64,9 @@ static struct {
     uint64_t prev_now, prev_ticks, prev_tick_time, prev_nested, prev_outer;
     uint64_t nested_render, outer_render, render_ema;
     uint64_t presents, last_present, forced;
+    bool game_paused;
+    /* why the governor did not measure */
+    uint64_t idle_paused, idle_speed, idle_mp, no_tick;
     /* event coalescing and vsync */
     uint64_t last_poll, polls, polls_skipped;
 } V;
@@ -100,7 +104,7 @@ void bs_play_config(void) {
 }
 
 uint32_t bs_play_target_fps(void) { return V.target_fps; }
-bool bs_play_wants_render(void) { return V.target_fps > 0; }
+bool bs_play_wants_render(void) { return V.target_fps > 0 || bs_gl_wants_render(); }
 
 /* ---- governor ------------------------------------------------------------ */
 
@@ -114,6 +118,7 @@ bool bs_gov_start(const bs_warp_api *api, uint32_t target_fps, uint32_t min_n,
     V.budget = cnt_hz / (target_fps ? target_fps : 1);
     V.current_n = 1;
     V.prev_now = V.render_ema = V.nested_render = V.outer_render = 0;
+    V.idle_paused = V.idle_speed = V.idle_mp = V.no_tick = 0;
     V.gov_live = true;
     return true;
 }
@@ -122,10 +127,21 @@ static uint64_t to_ns(uint64_t ticks) {
     return (uint64_t)((double)ticks * (1e9 / (double)V.cnt_hz));
 }
 
+static void snapshot(uint64_t now, uint64_t ticks, uint64_t tick_time) {
+    V.prev_now = now;
+    V.prev_ticks = ticks;
+    V.prev_tick_time = tick_time;
+    V.prev_nested = V.nested_render;
+    V.prev_outer = V.outer_render;
+}
+
 /*
- * tick_ns: mean cost of one sim tick since the last call, without the renders
- * the mid-tick pump nests in it (they stop once ticks_per_turn >= 2).
- * frame_ns: everything else since the last call, counting exactly one render.
+ * One sample covers everything since the previous one, including main-loop
+ * iterations in which no tick ran: their work is real non-tick cost, and
+ * dropping it made ema_frame read far below the true frame time.
+ * tick_ns: mean cost of a sim tick, without the renders the mid-tick pump nests
+ * in it (they stop once ticks_per_turn >= 2). frame_ns: everything else,
+ * counting exactly one render. Time spent not warping is never in a sample.
  */
 void bs_gov_before_turn(const uint8_t *idler, uint64_t now) {
     if (!V.gov_live) return;
@@ -135,25 +151,30 @@ void bs_gov_before_turn(const uint8_t *idler, uint64_t now) {
     const uint64_t ticks = atomic_load_explicit(&bs_sim_tick, memory_order_relaxed);
     const uint64_t tick_time = atomic_load_explicit(&bs_tick_time, memory_order_relaxed);
 
-    const uint64_t prev = V.prev_now;
-    const uint64_t interval = now - prev, n_ticks = ticks - V.prev_ticks;
-    const uint64_t in_ticks = tick_time - V.prev_tick_time;
-    const uint64_t nested = V.nested_render - V.prev_nested;
-    const uint64_t outer = V.outer_render - V.prev_outer;
-    V.prev_now = now;
-    V.prev_ticks = ticks;
-    V.prev_tick_time = tick_time;
-    V.prev_nested = V.nested_render;
-    V.prev_outer = V.outer_render;
-
     uint32_t n;
     if (speed != SPEED_FASTEST || paused || multi) {
+        if (paused) V.idle_paused++;
+        else if (multi) V.idle_mp++;
+        else V.idle_speed++;
+        V.prev_now = 0;             /* the next sample starts afresh */
         n = V.api.update(V.handle, 0, 0, speed == SPEED_FASTEST, paused, !multi);
-    } else if (!prev || !n_ticks || interval > MAX_SAMPLE_S * V.cnt_hz) {
-        return;                     /* nothing measured: keep the batch */
     } else {
+        const uint64_t interval = now - V.prev_now;
+        if (!V.prev_now || interval > MAX_SAMPLE_S * V.cnt_hz) {
+            snapshot(now, ticks, tick_time);    /* first, or a loading stall */
+            return;
+        }
+        const uint64_t n_ticks = ticks - V.prev_ticks;
+        if (!n_ticks) {
+            V.no_tick++;            /* keep the batch and keep accumulating */
+            return;
+        }
+        const uint64_t in_ticks = tick_time - V.prev_tick_time;
+        const uint64_t nested = V.nested_render - V.prev_nested;
+        const uint64_t outer = V.outer_render - V.prev_outer;
         const uint64_t pure = in_ticks > nested ? in_ticks - nested : 0;
         const uint64_t rest = interval > in_ticks + outer ? interval - in_ticks - outer : 0;
+        snapshot(now, ticks, tick_time);
         n = V.api.update(V.handle, to_ns(pure / n_ticks), to_ns(rest + V.render_ema),
                          1, 0, 1);
     }
@@ -184,6 +205,8 @@ static uint64_t turn_detour(void *idler, float dt) {
 /* ---- rendering ----------------------------------------------------------- */
 
 void bs_play_render(bs_render_fn orig, void *idler, uint64_t run_sim) {
+    if (bs_gl_wants_render())
+        V.game_paused = ((const uint8_t *)idler)[IDLER_PAUSED] != 0;
     if (!V.gov_live) {
         orig(idler, run_sim);
         return;
@@ -225,6 +248,7 @@ static void present_detour(void *gfx) {
         V.presents++;
         V.last_present = now;
         bs_fps_frame(&g_fps, now);
+        bs_gl_frame(&g_fps, now, V.game_paused);
     }
     if (V.frame_cb) V.frame_cb();
 }
@@ -343,7 +367,7 @@ void bs_play_setup(const bs_image_info *img, void *blood, bool builtin_hooks,
     V.cnt_hz = __builtin_arm_rsr64("cntfrq_el0");
     bs_fps_init(&g_fps, V.cnt_hz);
 
-    if (V.fps_on && (builtin_hooks || V.target_fps))
+    if ((V.fps_on && (builtin_hooks || V.target_fps)) || bs_gl_wants_present())
         V.meter_live = call_patch("fps_present", 0x973c58, PRESENT_SITES,
                                   COUNT_OF(PRESENT_SITES), (void *)present_detour,
                                   &present_orig);
@@ -393,6 +417,10 @@ void bs_play_log_stats(const char *why) {
             (unsigned long long)w.idle_updates, (unsigned long long)w.current_n,
             w.warp_updates ? (double)w.sum_n / (double)w.warp_updates : 0.0,
             w.ema_tick_ns / 1e6, w.ema_frame_ns / 1e6, (unsigned long long)V.forced);
+    if (V.handle)
+        say("warp(%s) idle_paused=%llu idle_speed=%llu idle_mp=%llu no_tick=%llu", why,
+            (unsigned long long)V.idle_paused, (unsigned long long)V.idle_speed,
+            (unsigned long long)V.idle_mp, (unsigned long long)V.no_tick);
     if (V.events_live)
         say("stats(%s) events polled=%llu coalesced=%llu", why,
             (unsigned long long)V.polls, (unsigned long long)V.polls_skipped);

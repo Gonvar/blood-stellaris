@@ -23,6 +23,8 @@
  *                    FPS meter and 60 FPS governor, see play.h
  *   BS_WORKER_OPT, BS_FAST_MATH, BS_PREFETCH, BS_OPINION_CACHE
  *                    opt-in performance patches, see perf.h
+ *   BS_GL_ORPHAN, BS_CURSOR_DEDUP, BS_ADAPTIVE_LOD, ...
+ *                    opt-in render patches, see gl_opt.h
  */
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -39,6 +41,7 @@
 #include <unistd.h>
 
 #include "arm64_hook.h"
+#include "gl_opt.h"
 #include "perf.h"
 #include "play.h"
 
@@ -207,6 +210,7 @@ static void log_stats(const char *why) {
     static const char *const modes[] = { "off", "probe", "active" };
     bs_perf_log_stats(why);
     bs_play_log_stats(why);
+    bs_gl_log_stats(why);
     for (unsigned i = 0; i < G.nslots; i++) {
         hook_slot *s = &G.slots[i];
         if (!s->hook.installed) continue;
@@ -341,6 +345,7 @@ static void auto_cmd_frame(void) {
 static void maybe_terminate(void) {
     if (__builtin_expect(!g_term_requested, 1)) return;
     log_stats("exit");
+    bs_gl_restore();
     _exit(0);
 }
 
@@ -729,6 +734,9 @@ static void setup(void) {
     unsigned requested, installed;
     bs_perf_counts(&requested, &installed);
     G.armed |= installed > 0;
+    bs_gl_setup(&perf_img, perf_log);
+    bs_gl_counts(&requested, &installed);
+    G.armed |= installed > 0;
 
     const char *offsets = getenv("BS_HOOK_OFFSET");
     if (offsets && *offsets) {
@@ -764,13 +772,14 @@ static void shim_init(void) {
         unsigned ok = 0, requested, installed;
         for (unsigned i = 0; i < G.nslots; i++) ok += G.slots[i].hook.installed;
         bs_perf_counts(&requested, &installed);
-        unsigned play_requested, play_installed;
+        unsigned play_requested, play_installed, gl_requested, gl_installed;
         bs_play_counts(&play_requested, &play_installed);
-        logf_("dry run: %u/%u hooks installed, %u/%u perf patches, %u/%u play patches; "
-              "exiting before main()", ok, G.nslots, installed, requested,
-              play_installed, play_requested);
+        bs_gl_counts(&gl_requested, &gl_installed);
+        logf_("dry run: %u/%u hooks installed, %u/%u perf patches, %u/%u play patches, "
+              "%u/%u gl patches; exiting before main()", ok, G.nslots, installed,
+              requested, play_installed, play_requested, gl_installed, gl_requested);
         _exit(G.nslots && ok == G.nslots && installed == requested &&
-              play_installed == play_requested ? 0 : 3);
+              play_installed == play_requested && gl_installed == gl_requested ? 0 : 3);
     }
 }
 
@@ -778,6 +787,7 @@ __attribute__((destructor))
 static void shim_fini(void) {
     if (!G.armed) return;
     log_stats("exit");
+    bs_gl_restore();
     atomic_store(&G.stopping, true);
     if (pthread_main_np()) bs_play_shutdown();
     /* Hooks stay in place: other threads may still be running game code. */

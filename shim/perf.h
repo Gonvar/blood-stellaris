@@ -9,6 +9,7 @@
  *                     (BS_FAST_SIN=0 / BS_FAST_SQRT=0 / BS_FAST_MODSCAN=0 drop one)
  *   BS_PREFETCH       8-ahead prefetch in the per-ship weapon loop
  *   BS_OPINION_CACHE  per-tick CCountry::GetOpinion memo
+ *   BS_NO_TARGET_COPY no per-ship deep copy of the fleet's targeting data
  */
 #ifndef BS_PERF_H
 #define BS_PERF_H
@@ -57,6 +58,15 @@ typedef uint64_t (*bs_opinion_fn)(void *self, void *other, void *breakdown);
 extern bs_opinion_fn bs_opinion_orig;
 uint64_t bs_get_opinion(void *self, void *other, void *breakdown);
 void bs_opinion_counts(uint64_t *hits, uint64_t *misses, uint64_t *bypasses);
+typedef enum {
+    BS_BYPASS_BREAKDOWN, BS_BYPASS_NOTICK, BS_BYPASS_ID, BS_BYPASS_VAL,
+    BS_OPINION_BYPASS_KINDS
+} bs_opinion_bypass;
+void bs_opinion_bypass_counts(uint64_t out[BS_OPINION_BYPASS_KINDS]);
+
+/* In-place 5-word patch; `site` = game +0x844c14. E_STATE: bytes differ. */
+bs_hook_status bs_no_target_copy(uint32_t *site, uintptr_t code_start,
+                                 uintptr_t code_end);
 
 /* perf_thunks.S */
 extern const uint64_t *bs_modscan_defs_slot;    /* the game's definition-table global */

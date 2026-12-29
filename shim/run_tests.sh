@@ -63,9 +63,11 @@ OFFSETS="$HOT:entry"
 # Perf patches must refuse a binary whose bytes differ (the test target).
 rc=0
 BS_DRY_RUN=1 BS_WORKER_OPT=1 BS_FAST_MATH=1 BS_PREFETCH=1 BS_OPINION_CACHE=1 \
+    BS_NO_TARGET_COPY=1 BS_GL_ORPHAN=1 BS_ADAPTIVE_LOD=1 \
     run probe "$STUB" >/dev/null || rc=$?
 [ "$rc" = 3 ] || fail "perf: dry run must report refused patches (rc=$rc)"
 grep -q 'perf: 0/' "$LOG" || fail "perf: something was patched"
+grep -q 'gl_opt: 0/2 patches' "$LOG" || fail "gl_opt: something was patched"
 ! grep -q 'verified and installed' "$LOG" || fail "perf: patched a foreign binary"
 OFFSETS="$all"
 

@@ -11,6 +11,10 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                                  [--prefetch] [--opinion-cache] [--phase2]
                                  [--target-fps N] [--warp-min N] [--warp-max N]
                                  [--coalesce-events] [--no-vsync] [--play60]
+                                 [--gl-orphan|--no-gl-orphan] [--gl-vbo-ring]
+                                 [--no-target-copy|--target-copy]
+                                 [--cursor-dedup|--no-cursor-dedup]
+                                 [--adaptive-lod] [--threads N]
                                  [-- game args...]
   --vanilla   no injection at all
   --probe     hook and count, every call passes through (default)
@@ -41,7 +45,18 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                    (BS_COALESCE_EVENTS=1)
   --no-vsync       force the GL swap interval to 0 (BS_NO_VSYNC=1)
   --play60         --active --hz 60 --target-fps 60 --coalesce-events --no-vsync
-                   --phase2
+                   --phase2 --gl-orphan --no-target-copy --cursor-dedup
+                   A BS_* variable set to 0 still wins, e.g. BS_GL_ORPHAN=0
+  --gl-orphan      orphan the trail/particle vertex buffers before each upload
+                   (BS_GL_ORPHAN=1; BS_GL_ORPHAN_ALL=1 adds small VBs)
+  --gl-vbo-ring    rotate 16 buffers per trail/particle VB (BS_GL_VBO_RING=1)
+  --no-target-copy skip the per-ship copy of fleet targets (BS_NO_TARGET_COPY=1)
+  --cursor-dedup   drop repeated -[NSCursor set] (BS_CURSOR_DEDUP=1)
+  --adaptive-lod   hide trails, then particles, while p90 frame time > 18 ms
+                   (BS_ADAPTIVE_LOD=1; off by default)
+  --no-gl-orphan / --target-copy / --no-cursor-dedup
+                   leave that patch out, also from --play60
+  --threads N      pass threads=N to the game (job worker count, 1-64)
   (none of the patches work with --vanilla)
 Rendered FPS is logged as fps(periodic)/fps(exit) in every injected mode.
   -- ARGS     passed to the game, e.g. -- -continuelastsave
@@ -54,6 +69,9 @@ mode=probe hz=15 turbo=0 outer="" check=0 offset="${BS_HOOK_OFFSET:-}" auto="${B
 target="${BS_TARGET_FPS:-}" wmin="${BS_WARP_MIN_N:-}" wmax="${BS_WARP_MAX_N:-}"
 coalesce="${BS_COALESCE_EVENTS:-}" novsync="${BS_NO_VSYNC:-0}"
 worker="${BS_WORKER_OPT:-0}" math="${BS_FAST_MATH:-0}" prefetch="${BS_PREFETCH:-0}" opinion="${BS_OPINION_CACHE:-0}"
+orphan="${BS_GL_ORPHAN:-0}" ring="${BS_GL_VBO_RING:-0}" nocopy="${BS_NO_TARGET_COPY:-0}"
+cursor="${BS_CURSOR_DEDUP:-0}" lod="${BS_ADAPTIVE_LOD:-0}"
+threads="" no_orphan=0 keep_copy=0 no_cursor=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --vanilla) mode=vanilla turbo=0 ;;
@@ -68,14 +86,28 @@ while [ $# -gt 0 ]; do
         --fast-math) math=1 ;;
         --prefetch) prefetch=1 ;;
         --opinion-cache) opinion=1 ;;
-        --phase2) worker=1 math=1 prefetch=1 opinion=1 ;;
+        --phase2) worker="${BS_WORKER_OPT:-1}" math="${BS_FAST_MATH:-1}"
+                  prefetch="${BS_PREFETCH:-1}" opinion="${BS_OPINION_CACHE:-1}" ;;
+        --gl-orphan) orphan=1 ;;
+        --no-gl-orphan) no_orphan=1 ;;
+        --gl-vbo-ring) ring=1 ;;
+        --no-target-copy) nocopy=1 ;;
+        --target-copy) keep_copy=1 ;;
+        --cursor-dedup) cursor=1 ;;
+        --no-cursor-dedup) no_cursor=1 ;;
+        --adaptive-lod) lod=1 ;;
+        --threads) [ $# -ge 2 ] || { usage >&2; exit 2; }; threads="$2"; shift ;;
         --target-fps) [ $# -ge 2 ] || { usage >&2; exit 2; }; target="$2"; shift ;;
         --warp-min) [ $# -ge 2 ] || { usage >&2; exit 2; }; wmin="$2"; shift ;;
         --warp-max) [ $# -ge 2 ] || { usage >&2; exit 2; }; wmax="$2"; shift ;;
         --coalesce-events) coalesce=1 ;;
         --no-vsync) novsync=1 ;;
-        --play60) mode=active turbo=0 hz=60 target=60 coalesce=1 novsync=1
-                  worker=1 math=1 prefetch=1 opinion=1 ;;
+        --play60) mode=active turbo=0 hz=60 target=60
+                  coalesce="${BS_COALESCE_EVENTS:-1}" novsync="${BS_NO_VSYNC:-1}"
+                  worker="${BS_WORKER_OPT:-1}" math="${BS_FAST_MATH:-1}"
+                  prefetch="${BS_PREFETCH:-1}" opinion="${BS_OPINION_CACHE:-1}"
+                  orphan="${BS_GL_ORPHAN:-1}" nocopy="${BS_NO_TARGET_COPY:-1}"
+                  cursor="${BS_CURSOR_DEDUP:-1}" ;;
         --auto-cmd) [ $# -ge 2 ] || { usage >&2; exit 2; }; auto="$2"; shift ;;
         -h|--help) usage; exit 0 ;;
         --) shift; break ;;
@@ -83,6 +115,11 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+[ "$no_orphan" = 0 ] || orphan=0
+[ "$keep_copy" = 0 ] || nocopy=0
+[ "$no_cursor" = 0 ] || cursor=0
+[ -z "$threads" ] || { [[ "$threads" =~ ^[0-9]{1,2}$ ]] && ((10#$threads >= 1 && 10#$threads <= 64)); } ||
+    { echo "--threads must be 1-64" >&2; exit 2; }
 [[ "$hz" =~ ^[0-9]{1,4}$ ]] && ((10#$hz >= 4 && 10#$hz <= 1000)) ||
     { echo "--hz must be 4-1000" >&2; exit 2; }
 if [ -z "$outer" ]; then
@@ -117,10 +154,11 @@ pgrep -xq steam_osx || echo "warning: Steam does not seem to be running" >&2
 export SteamAppId=281990 SteamGameId=281990
 
 args=(-gdpr-compliant "$@")
+[ -z "$threads" ] || args+=("threads=$threads")
 
 if [ "$mode" = vanilla ]; then
     [ -z "$auto" ] || { echo "--auto-cmd/BS_AUTO_CMD needs the shim; use --probe" >&2; exit 2; }
-    case "$worker$math$prefetch$opinion$novsync$coalesce${target#0}" in
+    case "$worker$math$prefetch$opinion$novsync$coalesce$orphan$ring$nocopy$cursor$lod${target#0}" in
         *[1-9]*) echo "performance patches need the shim; use --probe or --turbo" >&2; exit 2 ;;
     esac
     unset DYLD_INSERT_LIBRARIES
@@ -137,6 +175,8 @@ export BS_MODE="$mode" BS_SIM_RENDER_HZ="$hz" BS_OUTER_RENDER_HZ="$outer" BS_HOO
 export BS_WORKER_OPT="$worker" BS_FAST_MATH="$math" BS_PREFETCH="$prefetch" BS_OPINION_CACHE="$opinion"
 export BS_TARGET_FPS="$target" BS_WARP_MIN_N="$wmin" BS_WARP_MAX_N="$wmax"
 export BS_COALESCE_EVENTS="$coalesce" BS_NO_VSYNC="$novsync"
+export BS_GL_ORPHAN="$orphan" BS_GL_VBO_RING="$ring" BS_NO_TARGET_COPY="$nocopy"
+export BS_CURSOR_DEDUP="$cursor" BS_ADAPTIVE_LOD="$lod"
 if [ "$check" = 1 ]; then export BS_DRY_RUN=1; else unset BS_DRY_RUN; fi
 unset BS_SKIP_UUID_CHECK
 

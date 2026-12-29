@@ -30,6 +30,8 @@ void bs_fps_frame(bs_fps *m, uint64_t now);
 /* avg/duration/pct_60fps cover everything since the reset; the percentiles and
  * the 1% low (mean of the slowest 1% of frames) the last BS_FPS_RING frames. */
 bool bs_fps_summarize(const bs_fps *m, bs_fps_summary *out);
+/* p90 frame time over the last `window` ticks of intervals; false if fewer. */
+bool bs_fps_window_p90(const bs_fps *m, uint64_t window, double *ms);
 void bs_fps_format(const bs_fps_summary *s, const char *why, char *buf, size_t len);
 
 #endif

@@ -1,0 +1,59 @@
+/*
+ * Phase 3 render-side patches for Stellaris v4.6.2 arm64.
+ *
+ * Env:
+ *   BS_GL_ORPHAN      1 = orphan the trail and particle VBs before the game's
+ *                     offset-0 glBufferSubData (+0x29e98c4)
+ *   BS_GL_ORPHAN_ALL  1 = also orphan every other VB up to 256 KB
+ *   BS_GL_VBO_RING    1 = rotate 16 GL names per tracked VB instead (A/B)
+ *   BS_CURSOR_DEDUP   1 = drop repeated -[NSCursor set] within 100 ms
+ *   BS_ADAPTIVE_LOD   1 = turn trails, then particles, off while p90 > 18 ms
+ */
+#ifndef BS_GL_OPT_H
+#define BS_GL_OPT_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "arm64_hook.h"
+#include "fps_meter.h"
+
+typedef void (*bs_gl_log_fn)(const char *line);
+
+/* Read the environment and install. Call once, single-threaded. */
+void bs_gl_setup(const bs_image_info *img, bs_gl_log_fn log);
+void bs_gl_counts(unsigned *requested, unsigned *installed);
+void bs_gl_log_stats(const char *why);
+/* Cursor dedup and adaptive LOD are driven by the present hook. */
+bool bs_gl_wants_present(void);
+/* Adaptive LOD also needs the Render hook, for the pause flag. */
+bool bs_gl_wants_render(void);
+/* Main thread, after every present. */
+void bs_gl_frame(const bs_fps *fps, uint64_t now, bool paused);
+/* Put the game's render toggles back. */
+void bs_gl_restore(void);
+
+/* ---- internals, exposed for the unit tests ------------------------------- */
+
+typedef struct { int32_t stride, capacity; uint32_t name; } bs_vb;
+typedef void (*bs_vbup_fn)(void *dev, bs_vb *vb, const void **datas,
+                           const int32_t *counts, int n);
+extern bs_vbup_fn bs_gl_vbup_orig;
+void bs_gl_vbup(void *dev, bs_vb *vb, const void **datas, const int32_t *counts, int n);
+/* `base` stands in for the game image (VB globals and GL proc pointers). */
+void bs_gl_vbup_config(const uint8_t *base, bool orphan, bool orphan_all, bool ring);
+typedef struct {
+    uint64_t orphan_calls, trail_calls, particle_calls, other_calls, ring_uploads,
+        trail_cap_bytes, particle_cap_bytes;
+} bs_gl_stats;
+void bs_gl_get_stats(bs_gl_stats *out);
+
+/* Swizzle -[NSCursor set]; false if the class is not there. */
+bool bs_cursor_install(void);
+void bs_cursor_counts(uint64_t *passed, uint64_t *deduped);
+
+void bs_lod_start(uint8_t *trails, uint8_t *particles);
+/* One decision per second of p90 frame time; returns the level 0..2. */
+int bs_lod_step(double p90_ms);
+
+#endif

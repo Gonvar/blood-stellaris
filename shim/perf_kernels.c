@@ -139,9 +139,25 @@ uint64_t bs_tick(void *state, void *cmd) {
 #define OPINION_BITS 16
 #define COUNTRY_ID_OFFSET 0x20
 bs_opinion_fn bs_opinion_orig;
-/* entry = epoch:20 | country_a:12 | country_b:12 | opinion:20 (signed) */
-static _Atomic uint64_t g_opinion[1u << OPINION_BITS];
-static counter g_op_hits, g_op_misses, g_op_bypass;
+/*
+ * Country ids carry a generation in the top byte (16777218, 234881042, ...), so
+ * the key holds both ids whole and an entry is 128 bits: {a:32 | b:32,
+ * tick:32 | opinion:32}. An aligned LDP/STP is single-copy atomic on every
+ * Apple Silicon core (FEAT_LSE2), so an entry is never read half written.
+ */
+typedef struct { _Alignas(16) uint64_t key, val; } opinion_slot;
+static opinion_slot g_opinion[1u << OPINION_BITS];
+static counter g_op_hits, g_op_misses, g_op_bypass[BS_OPINION_BYPASS_KINDS];
+
+static inline opinion_slot slot_load(const opinion_slot *p) {
+    opinion_slot v;
+    __asm__ volatile("ldp %0, %1, [%2]" : "=&r"(v.key), "=&r"(v.val) : "r"(p) : "memory");
+    return v;
+}
+
+static inline void slot_store(opinion_slot *p, uint64_t key, uint64_t val) {
+    __asm__ volatile("stp %0, %1, [%2]" :: "r"(key), "r"(val), "r"(p) : "memory");
+}
 
 /*
  * Entries are only used while a tick runs and only within that tick, so a
@@ -149,42 +165,84 @@ static counter g_op_hits, g_op_misses, g_op_bypass;
  * Changes to an opinion within one tick are not noticed.
  */
 uint64_t bs_get_opinion(void *self, void *other, void *breakdown) {
-    if (breakdown || !self || !other ||
-        atomic_load_explicit(&bs_tick_depth, memory_order_acquire) <= 0)
+    bs_opinion_bypass why;
+    if (breakdown) {
+        why = BS_BYPASS_BREAKDOWN;
         goto bypass;
-    const uint64_t tick = atomic_load_explicit(&bs_sim_tick, memory_order_acquire);
-    const uint64_t epoch = tick & 0xFFFFF;
-    uint32_t a, b;
-    memcpy(&a, (const uint8_t *)self + COUNTRY_ID_OFFSET, 4);
-    memcpy(&b, (const uint8_t *)other + COUNTRY_ID_OFFSET, 4);
-    if (!epoch || a >= 4096 || b >= 4096) goto bypass;
+    }
+    if (atomic_load_explicit(&bs_tick_depth, memory_order_acquire) <= 0) {
+        why = BS_BYPASS_NOTICK;
+        goto bypass;
+    }
+    const uint32_t tick = (uint32_t)atomic_load_explicit(&bs_sim_tick, memory_order_acquire);
+    uint32_t a = UINT32_MAX, b = UINT32_MAX;
+    if (self && other) {
+        memcpy(&a, (const uint8_t *)self + COUNTRY_ID_OFFSET, 4);
+        memcpy(&b, (const uint8_t *)other + COUNTRY_ID_OFFSET, 4);
+    }
+    if (!tick || a == UINT32_MAX || b == UINT32_MAX) {
+        why = BS_BYPASS_ID;
+        goto bypass;
+    }
 
-    const uint64_t key = epoch << 44 | (uint64_t)a << 32 | (uint64_t)b << 20;
-    _Atomic uint64_t *slot =
-        &g_opinion[((a << 12 | b) * 0x9E3779B1u) >> (32 - OPINION_BITS)];
-    const uint64_t e = atomic_load_explicit(slot, memory_order_relaxed);
-    if ((e & ~0xFFFFFull) == key) {
+    const uint64_t key = (uint64_t)a << 32 | b;
+    opinion_slot *slot = &g_opinion[(key * 0x9E3779B97F4A7C15ull) >> (64 - OPINION_BITS)];
+    const opinion_slot e = slot_load(slot);
+    if (e.key == key && e.val >> 32 == tick) {
         COUNT(g_op_hits.v);
-        return (uint32_t)((int32_t)((uint32_t)e << 12) >> 12);
+        return (uint32_t)e.val;
     }
     const uint64_t r = bs_opinion_orig(self, other, breakdown);
     const int32_t v = (int32_t)r;           /* the game returns an int in w0 */
-    if (v < -(1 << 19) || v >= (1 << 19)) {
-        COUNT(g_op_bypass.v);
+    if (v < -(1 << 19) || v >= (1 << 19)) { /* implausible: don't keep it */
+        COUNT(g_op_bypass[BS_BYPASS_VAL].v);
         return r;
     }
-    atomic_store_explicit(slot, key | ((uint32_t)v & 0xFFFFF), memory_order_relaxed);
+    slot_store(slot, key, (uint64_t)tick << 32 | (uint32_t)v);
     COUNT(g_op_misses.v);
     return r;
 bypass:
-    COUNT(g_op_bypass.v);
+    COUNT(g_op_bypass[why].v);
     return bs_opinion_orig(self, other, breakdown);
+}
+
+void bs_opinion_bypass_counts(uint64_t out[BS_OPINION_BYPASS_KINDS]) {
+    for (int i = 0; i < BS_OPINION_BYPASS_KINDS; i++) out[i] = LOAD(g_op_bypass[i].v);
 }
 
 void bs_opinion_counts(uint64_t *hits, uint64_t *misses, uint64_t *bypasses) {
     *hits = LOAD(g_op_hits.v);
     *misses = LOAD(g_op_misses.v);
-    *bypasses = LOAD(g_op_bypass.v);
+    *bypasses = 0;
+    for (int i = 0; i < BS_OPINION_BYPASS_KINDS; i++) *bypasses += LOAD(g_op_bypass[i].v);
+}
+
+/* ---- per-ship targeting copy (+0x844c14) --------------------------------- */
+
+/*
+ * CShipUpdateParallelFunc deep-copies the fleet's target lists for every ship
+ * and only reads the copy. Pass the map entry itself, and skip the destructor.
+ * `site` is +0x844c14; docs/re_armada_combat_sim.md section 1.
+ */
+#define TC_TAIL ((0x844c90 - 0x844c14) / 4)
+static const uint32_t TC_OLD[4] = { 0x91004101, 0x910123E0, 0x9400066E, 0x14000018 };
+static const uint32_t TC_NEW[4] = { 0x91004102, 0xAA1603E0, 0xAA1703E1, 0x1400001B };
+#define TC_TAIL_OLD 0xF00157C8u             /* adrp x8, destructor start */
+#define TC_TAIL_NEW 0x17FFFFABu             /* b +0x844b3c, next ship */
+
+bs_hook_status bs_no_target_copy(uint32_t *site, uintptr_t code_start,
+                                 uintptr_t code_end) {
+    if ((uintptr_t)site < code_start || (uintptr_t)(site + TC_TAIL + 1) > code_end)
+        return BS_HOOK_E_ARG;
+    if (memcmp(site, TC_OLD, sizeof TC_OLD) || site[TC_TAIL] != TC_TAIL_OLD)
+        return BS_HOOK_E_STATE;             /* all five, or nothing */
+    bs_hook_status rc = bs_patch_words(site, TC_NEW, 4, code_start, code_end);
+    if (rc != BS_HOOK_OK) return rc;
+    const uint32_t tail = TC_TAIL_NEW;
+    rc = bs_patch_words(site + TC_TAIL, &tail, 1, code_start, code_end);
+    /* The head alone would destroy a struct that was never built. */
+    if (rc != BS_HOOK_OK && bs_patch_words(site, TC_OLD, 4, code_start, code_end)) abort();
+    return rc;
 }
 
 /* ---- globals used by perf_thunks.S --------------------------------------- */
@@ -327,6 +385,14 @@ void bs_perf_setup(const bs_image_info *img, bs_perf_log_fn log) {
                                 (void *)bs_fast_modscan, &unused);
     }
 
+    if (on("BS_NO_TARGET_COPY", false)) {
+        P.requested++;
+        const bs_hook_status rc = bs_no_target_copy(
+            (uint32_t *)at(0x844c14), P.img->text_start, P.img->text_end);
+        if (rc == BS_HOOK_E_STATE) refuse("no_target_copy", 0x844c14);
+        else report("no_target_copy", 0x844c14, rc);
+    }
+
     if (prefetch) {
         P.requested++;
         if (!bytes_match(0x7c8770, 0x1c, 0x4acbe653d4d83ee1ull) ||
@@ -379,5 +445,13 @@ void bs_perf_log_stats(const char *why) {
         say("stats(%s) perf opinion_cache hits=%llu misses=%llu bypasses=%llu "
             "hit_rate=%.1f%%", why, (unsigned long long)h, (unsigned long long)m,
             (unsigned long long)b, h + m ? 100.0 * (double)h / (double)(h + m) : 0.0);
+        uint64_t why_b[BS_OPINION_BYPASS_KINDS];
+        bs_opinion_bypass_counts(why_b);
+        say("stats(%s) perf opinion_cache bypass_breakdown=%llu bypass_notick=%llu "
+            "bypass_id=%llu bypass_val=%llu", why,
+            (unsigned long long)why_b[BS_BYPASS_BREAKDOWN],
+            (unsigned long long)why_b[BS_BYPASS_NOTICK],
+            (unsigned long long)why_b[BS_BYPASS_ID],
+            (unsigned long long)why_b[BS_BYPASS_VAL]);
     }
 }

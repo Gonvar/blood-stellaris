@@ -55,6 +55,21 @@ bool bs_fps_summarize(const bs_fps *m, bs_fps_summary *out) {
     return true;
 }
 
+bool bs_fps_window_p90(const bs_fps *m, uint64_t window, double *ms) {
+    static uint64_t sorted[BS_FPS_RING];
+    const size_t have = m->frames < BS_FPS_RING ? (size_t)m->frames : BS_FPS_RING;
+    uint64_t sum = 0;
+    size_t n = 0;
+    while (n < have && sum < window) {
+        sorted[n] = m->ring[(m->frames - 1 - n) % BS_FPS_RING];
+        sum += sorted[n++];
+    }
+    if (!n || sum < window) return false;
+    qsort(sorted, n, sizeof *sorted, by_value);
+    *ms = (double)sorted[(n * 90 + 99) / 100 - 1] * 1000.0 / (double)m->hz;
+    return true;
+}
+
 void bs_fps_format(const bs_fps_summary *s, const char *why, char *buf, size_t len) {
     snprintf(buf, len, "fps(%s) frames=%llu duration_s=%.2f avg_fps=%.1f p50_fps=%.1f "
              "p1_low_fps=%.1f avg_ms=%.2f p95_ms=%.2f p99_ms=%.2f pct_60fps=%.1f%%",

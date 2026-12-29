@@ -260,6 +260,7 @@ static void test_modscan(void) {
 /* ---- opinion cache ------------------------------------------------------- */
 
 typedef struct { uint8_t pad[0x20]; uint32_t id; } country;
+#define GEN_ID 234881042u      /* a real id from the TEST save */
 static _Atomic uint64_t g_orig_calls;
 static int g_bias;
 
@@ -274,7 +275,8 @@ static uint64_t fake_opinion(void *a, void *b, void *breakdown) {
 }
 
 static uint64_t tick_body(void *state, void *cmd) {
-    static country a = { .id = 5 }, b = { .id = 9 }, big = { .id = 4096 };
+    static country a = { .id = 5 }, b = { .id = 9 }, gen = { .id = GEN_ID },
+        slot_reused = { .id = GEN_ID + (1u << 24) }, none = { .id = UINT32_MAX };
     (void)state;
     (void)cmd;
 #define ASK(x, y, bd) ((int32_t)bs_get_opinion(x, y, bd))
@@ -285,19 +287,22 @@ static uint64_t tick_body(void *state, void *cmd) {
     CHECK(ASK(&b, &a, NULL) == opinion_of(&b, &a));         /* direction matters */
     CHECK(atomic_load(&g_orig_calls) == n + 2);
     CHECK(ASK(&a, &b, &n) == opinion_of(&a, &b));           /* tooltip bypass */
-    CHECK(ASK(&a, &big, NULL) == opinion_of(&a, &big));
-    CHECK(ASK(&a, &big, NULL) == opinion_of(&a, &big));
-    CHECK(atomic_load(&g_orig_calls) == n + 5);
+    CHECK(ASK(&a, &gen, NULL) == opinion_of(&a, &gen));     /* generation ids cache */
+    CHECK(ASK(&a, &gen, NULL) == opinion_of(&a, &gen));
+    CHECK(atomic_load(&g_orig_calls) == n + 4);
+    CHECK(ASK(&a, &slot_reused, NULL) == opinion_of(&a, &slot_reused));
+    CHECK(ASK(&a, &none, NULL) == opinion_of(&a, &none));   /* invalid id bypass */
+    CHECK(atomic_load(&g_orig_calls) == n + 6);
     static country c = { .id = 11 };
     g_bias = 600000;                                        /* > signed 20 bit */
     CHECK(ASK(&a, &c, NULL) == opinion_of(&a, &c));
     CHECK(ASK(&a, &c, NULL) == opinion_of(&a, &c));
-    CHECK(atomic_load(&g_orig_calls) == n + 7);
+    CHECK(atomic_load(&g_orig_calls) == n + 8);
     g_bias = -5000;                                         /* negative survives */
     static country d = { .id = 12 };
     CHECK(ASK(&a, &d, NULL) == opinion_of(&a, &d));
     CHECK(ASK(&a, &d, NULL) == opinion_of(&a, &d));
-    CHECK(atomic_load(&g_orig_calls) == n + 8);
+    CHECK(atomic_load(&g_orig_calls) == n + 9);
     g_bias = 0;
     return 77;
 }
@@ -306,7 +311,7 @@ static void *hammer(void *unused) {
     country cs[64] = { 0 };
     (void)unused;
     uint64_t seed = (uintptr_t)&seed, bad = 0;
-    for (int i = 0; i < 64; i++) cs[i].id = (uint32_t)i * 63;
+    for (int i = 0; i < 64; i++) cs[i].id = (uint32_t)i * 63 | (uint32_t)(i % 3 * 14) << 24;
     for (int i = 0; i < 300000; i++) {
         seed = seed * 6364136223846793005ull + 1;
         country *a = &cs[seed >> 58], *b = &cs[(seed >> 40) & 63];
@@ -346,8 +351,51 @@ static void test_opinion(void) {
     uint64_t hits, misses, bypasses;
     bs_opinion_counts(&hits, &misses, &bypasses);
     CHECK(hits > 0 && misses > 0 && bypasses > 0);
+    uint64_t why[BS_OPINION_BYPASS_KINDS];
+    bs_opinion_bypass_counts(why);
+    CHECK(why[BS_BYPASS_BREAKDOWN] == 2 && why[BS_BYPASS_NOTICK] == 2);
+    CHECK(why[BS_BYPASS_ID] == 2 && why[BS_BYPASS_VAL] == 4);
     printf("  opinion cache: hits=%llu misses=%llu bypasses=%llu\n", hits, misses,
            bypasses);
+}
+
+/* ---- per-ship targeting copy patch --------------------------------------- */
+
+static void test_target_copy(void) {
+    enum { SITE = 100, TAIL = 31, WORDS = 256 };
+    static const uint32_t old[5] = { 0x91004101, 0x910123E0, 0x9400066E, 0x14000018,
+                                     0xF00157C8 };
+    static const uint32_t want[5] = { 0x91004102, 0xAA1603E0, 0xAA1703E1, 0x1400001B,
+                                      0x17FFFFAB };
+    static const unsigned where[5] = { 0, 1, 2, 3, TAIL };
+    uint32_t image[WORDS];
+    for (int i = 0; i < WORDS; i++) image[i] = 0xD503201F;
+    for (int i = 0; i < 5; i++) image[SITE + where[i]] = old[i];
+
+    for (int bad = 0; bad <= 5; bad++) {        /* 5 = no mismatch */
+        uint32_t code[WORDS];
+        memcpy(code, image, sizeof code);
+        if (bad < 5) code[SITE + where[bad]] ^= 1;
+        uint32_t *p = make_code(code, sizeof code);
+        const bs_hook_status rc =
+            bs_no_target_copy(p + SITE, (uintptr_t)p, (uintptr_t)(p + WORDS));
+        if (bad < 5) {
+            CHECK(rc == BS_HOOK_E_STATE && !memcmp(p, code, sizeof code));
+        } else {
+            CHECK(rc == BS_HOOK_OK);
+            for (int i = 0; i < 5; i++) code[SITE + where[i]] = want[i];
+            CHECK(!memcmp(p, code, sizeof code));
+        }
+    }
+
+    /* The original words are what the installed game really has. */
+    uint32_t real[TAIL + 1];
+    if (g_bin && !fseek(g_bin, g_slice + 0x844c14, SEEK_SET) &&
+        fread(real, sizeof real, 1, g_bin) == 1) {
+        for (int i = 0; i < 5; i++) CHECK(real[where[i]] == old[i]);
+    } else {
+        printf("  no_target_copy: game binary not available, words not checked\n");
+    }
 }
 
 /* ---- worker park and prefetch thunk -------------------------------------- */
@@ -406,6 +454,7 @@ int main(void) {
     test_sqrt();
     test_modscan();
     test_opinion();
+    test_target_copy();
     test_park();
     test_prefetch();
     printf("test_perf: %s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
