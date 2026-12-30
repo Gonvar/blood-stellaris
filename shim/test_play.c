@@ -428,6 +428,124 @@ static void test_pacing(void) {
     bs_play_shutdown();
 }
 
+/* ---- stutter guard -------------------------------------------------------- */
+
+static struct {
+    uint32_t sim_ms, render_ms;
+    bool reject;                /* the call site's own checks say no */
+    uint64_t yes, tpt_inside;
+} SG;
+static int32_t sg_tpt = 1;
+
+static uint64_t now_ticks(void) { return __builtin_arm_rsr64("cntvct_el0"); }
+static void spin(uint64_t ticks) {
+    const uint64_t end = now_ticks() + ticks;
+    while (now_ticks() < end) {}
+}
+static void sg_render(void *i, uint64_t run_sim) {
+    (void)i; (void)run_sim;
+    spin(SG.render_ms * MS);
+    bs_play_test_present(now_ticks());
+}
+/* A tick of sim_ms of sim work with a pump point every 0.5 ms. */
+static uint64_t sg_tick(void *state, void *cmd) {
+    (void)state; (void)cmd;
+    SG.tpt_inside = (uint64_t)sg_tpt;
+    for (uint32_t i = 0; i < 2 * SG.sim_ms; i++) {
+        spin(MS / 2);
+        if (bs_share_active && bs_play_share_gate()) {
+            SG.yes++;
+            if (SG.reject) continue;
+            spin(5 * MS);       /* the pump's work ahead of Render */
+            bs_play_render(sg_render, idler, 0);
+        }
+    }
+    return 0;
+}
+
+static uint64_t sg_run(uint32_t sim_ms, uint32_t render_ms, bool reject) {
+    SG.sim_ms = sim_ms;
+    SG.render_ms = render_ms;
+    SG.reject = reject;
+    SG.yes = 0;
+    bs_play_test_present(now_ticks());
+    const uint64_t t0 = now_ticks();
+    bs_tick(NULL, NULL);
+    return now_ticks() - t0;
+}
+
+static void sg_start(const char *guard_ms, const char *share, uint64_t now) {
+    const bs_warp_api api = { f_init, f_update, f_stats, f_free, NULL };
+    if (guard_ms) setenv("BS_STUTTER_GUARD_MS", guard_ms, 1);
+    else unsetenv("BS_STUTTER_GUARD_MS");
+    setenv("BS_SIM_SHARE_MIN", share, 1);
+    bs_play_config();
+    sg_tpt = 1;
+    CHECK(bs_gov_start(&api, 60, 1, 16, &sg_tpt, HZ));
+    bs_play_test_deadline(16, strtod(share, NULL), 4 * MS, 5 * MS);
+    bs_play_test_pump_flag(NULL);
+    set_state(4, 0, 0);
+    answer = 2;
+    bs_gov_before_turn(idler, now);
+    sim(1, MS);
+    bs_gov_before_turn(idler, now + 10 * MS);
+    CHECK(sg_tpt == 16);
+}
+
+static void test_stutter_guard(void) {
+    setenv("BS_TARGET_FPS", "60", 1);
+    setenv("BS_DEADLINE_CUT", "1", 1);
+    bs_tick_orig = sg_tick;
+    uint64_t armed, mid, saved;
+
+    sg_start(NULL, "0", 4000 * HZ);             /* on by default, 18 ms */
+    for (int i = 0; i < 5; i++) sg_run(4, 5, false);
+    bs_play_guard_counts(&armed, &mid, &saved);
+    CHECK(SG.tpt_inside == 1 && sg_tpt == 16 && !bs_share_active);
+    CHECK(armed == 5 && mid == 0 && saved == 0);
+
+    bs_gov_before_turn(idler, 4000 * HZ + 200 * MS);    /* drop those ticks */
+    const uint64_t took = sg_run(60, 10, false);
+    bs_play_guard_counts(&armed, &mid, &saved);
+    CHECK(mid >= 2 && mid <= 1 + took / (18 * MS) && saved == 1 && sg_tpt == 16);
+    CHECK(SG.yes == mid);
+    /* The frames (15 ms each with the pump's own work) are not tick cost. */
+    bs_gov_before_turn(idler, 4000 * HZ + 400 * MS);
+    CHECK(seen_tick > 58000000 && seen_tick < 69000000);
+
+    const uint64_t rejected = sg_run(60, 10, true);     /* no storm */
+    bs_play_guard_counts(&armed, &mid, &saved);
+    CHECK(SG.yes >= 1 && SG.yes <= 1 + rejected / (18 * MS) && saved == 1);
+
+    set_state(4, 1, 0);                         /* paused: not armed */
+    bs_gov_before_turn(idler, 4000 * HZ + 500 * MS);
+    sg_run(1, 1, false);
+    uint64_t armed_after;
+    bs_play_guard_counts(&armed_after, &mid, &saved);
+    CHECK(SG.tpt_inside == 1 && sg_tpt == 1 && armed_after == armed);
+    bs_play_shutdown();
+
+    sg_start("0", "0", 4100 * HZ);              /* switched off */
+    sg_run(30, 1, false);
+    bs_play_guard_counts(&armed, &mid, &saved);
+    CHECK(SG.tpt_inside == 16 && armed == 0 && mid == 0);
+    bs_play_shutdown();
+
+    sg_start(NULL, "0.25", 4200 * HZ);          /* sim share replaces it */
+    sg_run(1, 1, false);
+    bs_play_guard_counts(&armed, &mid, &saved);
+    CHECK(SG.tpt_inside == 16 && armed == 0);
+    bs_play_shutdown();
+
+    unsetenv("BS_TARGET_FPS");
+    unsetenv("BS_DEADLINE_CUT");
+    unsetenv("BS_STUTTER_GUARD_MS");
+    unsetenv("BS_SIM_SHARE_MIN");
+    bs_play_config();
+    bs_tick_enter_hook = NULL;
+    bs_tick_exit_hook = NULL;
+}
+
 static struct { int appends, flushes, trails, updates; double dt; } FXC;
 static void f_append(const void *r, int n) { (void)r; (void)n; FXC.appends++; }
 static void f_flush(void *c, void *a, void *b) { (void)c; (void)a; (void)b; FXC.flushes++; }
@@ -593,6 +711,7 @@ int main(void) {
     test_deadline();
     test_share_gate();
     test_pacing();
+    test_stutter_guard();
     test_fx();
     test_real_blood();
     test_emitter_guard();

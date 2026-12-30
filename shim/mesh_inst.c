@@ -229,7 +229,8 @@ static bool gl_resolve(void) {
 
 /* ---- program cache -------------------------------------------------------- */
 
-#define PROGRAMS 64
+#define PROGRAMS 128
+#define BONE_ARRAY "UNIFORM2"       /* constant buffer slot 2: Animation */
 #define MAX_SOURCE (256 * 1024)
 
 typedef struct { int from, to, words; uint32_t type; bool set; float last[16]; } uniform;
@@ -240,6 +241,7 @@ typedef struct {
     int attrib[4];                  /* per-instance attribute locations */
     uniform *u;
     uint32_t n_u;
+    bool skinned;                   /* reads the bone palette */
 } program;
 
 static struct {
@@ -253,6 +255,7 @@ static struct {
 static _Thread_local struct {
     const bs_mesh_rec *recs;
     uint32_t n, draws, failed;
+    bool anim, rigid_only;
 } G;
 
 __attribute__((format(printf, 1, 2)))
@@ -450,6 +453,20 @@ static const char *link_clone(program *p, const char *vs) {
     return why;
 }
 
+static bool reads_bones(uint32_t prog) {
+    int count = 0;
+    glGetProgramiv(prog, GL_ACTIVE_UNIFORMS, &count);
+    for (int i = 0; i < count; i++) {
+        char name[128] = "";
+        int len = 0, size = 0;
+        uint32_t type = 0;
+        glGetActiveUniform(prog, (uint32_t)i, sizeof name, &len, &size, &type, name);
+        name[strcspn(name, "[")] = 0;
+        if (!strcmp(name, BONE_ARRAY)) return true;
+    }
+    return false;
+}
+
 static const char *build(program *p) {
     if (!attached(p->prog, &p->vs, &p->fs)) return "shaders not attached";
     char *vs = source_of(p->vs), *fs = source_of(p->fs);
@@ -496,16 +513,20 @@ static program *lookup(uint32_t prog) {
     }
     p->prog = prog;
     const char *why = build(p);
+    p->skinned = reads_bones(prog);
     if (why) {
         if (p->inst) glDeleteProgram(p->inst);
         p->inst = 0;
         S.st.progs_fallback++;
-        say("mesh_instance program %u: stock draws (%s)", prog, why);
+        S.st.anim_progs_fallback += p->skinned;
+        say("mesh_instance program %u%s: stock draws (%s)", prog,
+            p->skinned ? " (skinned)" : "", why);
     } else {
         S.st.progs_ok++;
-        say("mesh_instance program %u: instanced clone %u (%u uniforms, attribs "
-            "%d,%d,%d,%d)", prog, p->inst, p->n_u, p->attrib[0], p->attrib[1],
-            p->attrib[2], p->attrib[3]);
+        S.st.anim_progs_ok += p->skinned;
+        say("mesh_instance program %u%s: instanced clone %u (%u uniforms, attribs "
+            "%d,%d,%d,%d)", prog, p->skinned ? " (skinned)" : "", p->inst, p->n_u,
+            p->attrib[0], p->attrib[1], p->attrib[2], p->attrib[3]);
     }
     while (glGetError() != GL_NO_ERROR) {}
     return p;
@@ -518,7 +539,7 @@ bool bs_inst_gl_draw(uint32_t mode, int32_t count, const bs_mesh_rec *recs, uint
     if (!cur) return false;
     for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; i++) {}
     program *p = lookup((uint32_t)cur);
-    if (!p->inst) return false;
+    if (!p->inst || (G.anim && G.rigid_only && p->skinned)) return false;
     /* The layout assumption, checked on every draw: the array the engine just
      * uploaded holds the representative's matrix, column by column. */
     for (int i = 0; i < 4; i++) {
@@ -577,6 +598,10 @@ bool bs_inst_gl_draw(uint32_t mode, int32_t count, const bs_mesh_rec *recs, uint
     }
     S.st.calls++;
     S.st.recs += n - 1;
+    if (G.anim) {
+        S.st.anim_calls++;
+        S.st.anim_recs += n - 1;
+    }
     return true;
 }
 
@@ -588,7 +613,13 @@ void bs_inst_begin(const bs_mesh_rec *recs, uint32_t n) {
     G.recs = recs;
     G.n = n;
     G.draws = G.failed = 0;
+    G.anim = G.rigid_only = false;
     S.uploaded = 0;
+}
+
+void bs_inst_anim_group(bool rigid_only) {
+    G.anim = true;
+    G.rigid_only = rigid_only;
 }
 
 bool bs_inst_end(void) {

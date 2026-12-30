@@ -19,6 +19,9 @@
  *   BS_PREFER           fps (default: 1/BS_TARGET_FPS budget) | speed (4/3 of it)
  *   BS_SIM_SHARE_MIN    0 (off) .. 0.9: in ticks too heavy for one frame, let
  *                       the mid-tick pump draw, giving the sim at least this share
+ *   BS_STUTTER_GUARD_MS with BS_DEADLINE_CUT and no sim share: a tick that
+ *                       leaves the screen this long without a frame gets one
+ *                       from the mid-tick pump (default 18, 0 = off)
  */
 #ifndef BS_PLAY_H
 #define BS_PLAY_H
@@ -47,13 +50,16 @@ void bs_play_reset_fps(void);
 void bs_play_log_stats(const char *why);
 void bs_play_shutdown(void);
 
-/* ---- sim share ----------------------------------------------------------- */
+/* ---- sim share and stutter guard ----------------------------------------- */
 
 /* True inside a tick whose mid-tick pump the governor opened (main thread). */
 extern bool bs_share_active;
 /* The redraw gate's answer while bs_share_active; at most one yes per frame
- * budget, and none sooner than the share interval after a present. */
+ * budget, and none sooner than the share interval after a present (stutter
+ * guard: the guard time, for both). */
 bool bs_play_share_gate(void);
+/* Ticks the guard armed, frames drawn inside them, ticks that drew at least one. */
+void bs_play_guard_counts(uint64_t *armed, uint64_t *mid_renders, uint64_t *saved);
 
 /* ---- deadline governor, exposed for the unit tests ----------------------- */
 

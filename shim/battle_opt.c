@@ -1,5 +1,6 @@
 /*
- * Phase 4B battle-sim kernels (docs/opus_60fps_armada_plan.md section 5, A1-A4).
+ * Phase 4B battle-sim kernels (docs/opus_60fps_armada_plan.md section 5, A1-A4)
+ * and the per-weapon range prefilter (docs/re_armada_combat_sim.md section 2.2).
  * Hook bodies only; perf_kernels.c verifies the game bytes and installs them.
  */
 #include <stdlib.h>
@@ -23,7 +24,8 @@ static inline uint64_t mix(uint64_t x) { return x * 0x9E3779B97F4A7C15ull; }
 
 /* ---- per-thread state: counters and the damage cache --------------------- */
 
-enum { T_HIT, T_MISS, T_OK, T_BAD, D_HIT, D_MISS, D_BAD, N_COUNTERS };
+enum { T_HIT, T_MISS, T_OK, T_BAD, D_HIT, D_MISS, D_BAD,
+       R_CALLS, R_PASSED, R_IN, R_KEPT, R_BAD, N_COUNTERS };
 
 #define DMG_WAYS 128
 #define DMG_IO 7                /* quadwords +0x12deb2c rewrites at x1 */
@@ -332,4 +334,120 @@ void bs_damage_counts(uint64_t *hits, uint64_t *misses, uint64_t *mismatches) {
     *hits = total(D_HIT);
     *misses = total(D_MISS);
     *mismatches = total(D_BAD);
+}
+
+/* ---- per-weapon range prefilter (+0xd9be84) ------------------------------ */
+
+bs_limits_fn bs_range_limits;
+const uint8_t *const *bs_range_ship_table;
+const uint8_t *const *bs_range_null_ship;
+void *bs_range_orig;
+bool bs_range_shadow;
+
+#define ADD(c, v) SET(c, LOAD(c) + (v))
+
+typedef uint64_t (*getter_fn)(const void *obj);
+static uint64_t vget(const void *obj, size_t slot) {
+    return (*(const getter_fn *const *)obj)[slot / 8](obj);
+}
+
+/* The position +0x20454c measures from: that of the ship the weapon names. */
+static const uint8_t *own_position(const uint8_t *weapon) {
+    const uint8_t *mount, *table = *bs_range_ship_table, *obj = NULL;
+    uint32_t id, count, have = 0;
+    memcpy(&mount, weapon + 0x60, 8);
+    memcpy(&id, mount + 0x78, 4);
+    if (table) {
+        memcpy(&count, table + 0x20, 4);
+        if ((id & 0xffffff) < count) {
+            const uint8_t *entries;
+            memcpy(&entries, table + 0x18, 8);
+            memcpy(&obj, entries + (size_t)(id & 0xffffff) * 16 + 8, 8);
+        }
+    }
+    if (obj) memcpy(&have, obj + 0x18, 4);
+    if (!obj || have != id) obj = *bs_range_null_ship;
+    return (const uint8_t *)vget(obj, 0x90);
+}
+
+/*
+ * The game's distance (+0x111a78) is dx*dx/1e5 + dy*dy/1e5, truncated, and is
+ * rejected when above max2; when both |dx| and |dy| are under 10000 it counts
+ * as 0 instead. Beyond the radius returned here on either axis the distance is
+ * therefore above max2. -1: don't filter.
+ */
+static int64_t box_radius(int64_t max2) {
+    if (max2 < 0 || max2 >= (int64_t)1 << 45) return -1;
+    const int64_t r = (int64_t)__builtin_sqrt((double)((uint64_t)(max2 + 1) * 100000)) + 16;
+    return r < 10000 ? 10000 : r;
+}
+
+static inline uint64_t gap(uint64_t a, uint64_t b) {
+    const uint64_t d = a - b;               /* wraps like the game's */
+    return (int64_t)d < 0 ? 0 - d : d;
+}
+
+/* The candidates that can pass the range test, in their original order.
+ * SIZE_MAX: leave the call alone. */
+static size_t range_select(const uint8_t *weapon, const uint8_t *ctx, const bs_ranges *r,
+                           int32_t *out) {
+    const size_t n = (size_t)(r->idx_end - r->idx);
+    if (n <= BS_RANGE_MIN_CANDS || n > BS_RANGE_MAX_CANDS) return SIZE_MAX;
+    const uint8_t *ship;
+    memcpy(&ship, ctx + 0x68, 8);
+    /* The two checks the game makes before it looks at ranges at all. */
+    if (!(uint32_t)vget(ship, 0x20) || !(vget(weapon, 0x40) & 1)) return SIZE_MAX;
+    int64_t limits[2];
+    bs_range_limits(limits, ship, weapon);
+    const int64_t radius = box_radius(limits[1]);
+    if (radius < 0) return SIZE_MAX;
+    const uint8_t *pos = own_position(weapon);
+    uint64_t ox, oy;
+    memcpy(&ox, pos + 0x08, 8);
+    memcpy(&oy, pos + 0x10, 8);
+    size_t kept = 0;
+    for (size_t i = 0; i < n; i++) {
+        const int32_t index = r->idx[i];
+        const uint8_t *rec = r->ship + (ptrdiff_t)index * 64;
+        uint64_t x, y;
+        memcpy(&x, rec + 0x10, 8);
+        memcpy(&y, rec + 0x18, 8);
+        const uint64_t dx = gap(x, ox), dy = gap(y, oy);
+        /* Never reject near the range where the game's arithmetic changes. */
+        const bool far = (dx > (uint64_t)radius || dy > (uint64_t)radius) &&
+                         (dx | dy) < (uint64_t)1 << 31;
+        out[kept] = index;
+        kept += !far;
+    }
+    return kept;
+}
+
+void bs_range_filter(void *self_, void *weapon, void *ctx, const bs_ranges *r, void *out) {
+    static __thread int32_t kept_idx[BS_RANGE_MAX_CANDS];
+    thread_state *me = self();
+    const size_t kept = range_select(weapon, ctx, r, kept_idx);
+    if (kept == SIZE_MAX) {
+        BUMP(me->n[R_PASSED]);
+        bs_range_call(self_, weapon, ctx, r, out);
+        return;
+    }
+    BUMP(me->n[R_CALLS]);
+    ADD(me->n[R_IN], (uint64_t)(r->idx_end - r->idx));
+    ADD(me->n[R_KEPT], kept);
+    bs_ranges f = *r;
+    f.idx = kept_idx;
+    f.idx_end = kept_idx + kept;
+    if (!bs_range_shadow) {
+        bs_range_call(self_, weapon, ctx, &f, out);
+        return;
+    }
+    uint64_t filtered[2] = { 0, 0 };
+    bs_range_call(self_, weapon, ctx, &f, filtered);
+    bs_range_call(self_, weapon, ctx, r, out);      /* the game gets the original */
+    if (memcmp(filtered, out, sizeof filtered)) BUMP(me->n[R_BAD]);
+}
+
+void bs_range_counts(bs_range_stats *o) {
+    *o = (bs_range_stats){ total(R_CALLS), total(R_PASSED), total(R_IN), total(R_KEPT),
+                           total(R_BAD) };
 }

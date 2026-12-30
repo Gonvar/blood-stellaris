@@ -252,6 +252,56 @@ bs_hook_status bs_no_target_copy(uint32_t *site, uintptr_t code_start,
     return rc;
 }
 
+/* ---- per-fleet targeting copy before the missile update (+0x7c89dc) ------ */
+
+/*
+ * CGameState::MicroUpdate copies each fleet's target lists for +0x1168758, whose
+ * callees (+0xa62e30, +0xa60830, +0xa617c0, +0xd99ac0) only read them, and the
+ * map holding them is written only by the function doing the copy. So the map
+ * entry itself is passed. The destructor being skipped also reloaded the loop
+ * count into x21, which the new code must do; one more word comes from turning
+ * the end() compare, whose branch is always taken on the fall-through path,
+ * into a plain branch. `site` is +0x7c89cc.
+ */
+static const uint32_t TC2_OLD[14] = {
+    0xEB08013F, 0x540001A0, 0x91004121, 0x910223E0, 0x9401F6FE, 0x1400001E, 0xD001730B,
+    0x395B216B, 0x0B0B014A, 0x1100054A, 0x93407D4A, 0x9B192148, 0xEB08013F, 0x54FFFEA1 };
+static const uint32_t TC2_NEW[14] = {
+    0x1400000E, 0x91004121, 0xAA1503E0, 0x94267F60, 0xF9401FF5, 0x17FFFFBB, 0xD001730B,
+    0x395B216B, 0x0B0B014A, 0x1100054A, 0x93407D4A, 0x9B192148, 0xEB08013F, 0x54FFFE81 };
+/* The empty-map path: add x1,sp,#0x88; mov x0,x21; bl +0x1168758 ... and the
+ * destructor's "ldr x21, [sp, #0x38]". */
+#define TC2_CALL ((0x7c8a58 - 0x7c89cc) / 4)
+#define TC2_RELOAD ((0x7c8b3c - 0x7c89cc) / 4)
+static const uint32_t TC2_CALL_WORDS[3] = { 0x910223E1, 0xAA1503E0, 0x94267F3E };
+#define TC2_RELOAD_WORD 0xF9401FF5u
+
+bs_hook_status bs_no_target_copy2(uint32_t *site, uintptr_t code_start,
+                                  uintptr_t code_end) {
+    if ((uintptr_t)site < code_start || (uintptr_t)(site + TC2_RELOAD + 1) > code_end)
+        return BS_HOOK_E_ARG;
+    if (memcmp(site, TC2_OLD, sizeof TC2_OLD) ||
+        memcmp(site + TC2_CALL, TC2_CALL_WORDS, sizeof TC2_CALL_WORDS) ||
+        site[TC2_RELOAD] != TC2_RELOAD_WORD)
+        return BS_HOOK_E_STATE;
+    /*
+     * Three writes: the probe loop branches to word 6 (+0x7c89e4, unchanged),
+     * which the patcher refuses inside a range. So take the branch at word 13
+     * away, write words 0..5, then put the retargeted branch back.
+     */
+    const uint32_t nop = 0xD503201F;
+    bs_hook_status rc = bs_patch_words(site + 13, &nop, 1, code_start, code_end);
+    if (rc != BS_HOOK_OK) return rc;
+    rc = bs_patch_words(site, TC2_NEW, 6, code_start, code_end);
+    if (rc != BS_HOOK_OK) {
+        if (bs_patch_words(site + 13, &TC2_OLD[13], 1, code_start, code_end)) abort();
+        return rc;
+    }
+    /* A head without the branch would skip the copy path: never leave it. */
+    if (bs_patch_words(site + 13, &TC2_NEW[13], 1, code_start, code_end)) abort();
+    return BS_HOOK_OK;
+}
+
 /* ---- globals used by perf_thunks.S --------------------------------------- */
 
 #define MODSCAN_DEFS_OFFSET 0x35a9a88ull
@@ -260,6 +310,8 @@ void *bs_weapon_orig;
 uint64_t bs_prefetch_calls;
 uint32_t (*bs_deadline_is_last)(uint32_t index);
 void *bs_deadline_next;
+uint64_t bs_prefetch_all_calls[BS_PF_KINDS];
+void *bs_prefetch_next[BS_PF_NEXTS];
 
 /* ---- installation -------------------------------------------------------- */
 
@@ -269,6 +321,7 @@ static struct {
     unsigned requested, installed;
     bool worker, fast_sin, fast_sqrt, modscan, prefetch, opinion, tick;
     bool chunk, target, pair, damage;
+    bool prefetch_all, range;
 } P;
 
 __attribute__((format(printf, 1, 2)))
@@ -311,10 +364,10 @@ static bool refuse(const char *name, uint64_t offset) {
 
 static bool entry_patch(const char *name, uint64_t offset, size_t len, uint64_t hash,
                         void *replacement, void **orig) {
-    static bs_hook hooks[12];
+    static bs_hook hooks[16];
     static unsigned n;
     P.requested++;
-    if (n == 12 || !bytes_match(offset, len, hash)) return refuse(name, offset);
+    if (n == 16 || !bytes_match(offset, len, hash)) return refuse(name, offset);
     return report(name, offset,
                   bs_hook_install_entry(&hooks[n++], at(offset), replacement, orig,
                                         P.img->text_end));
@@ -322,9 +375,9 @@ static bool entry_patch(const char *name, uint64_t offset, size_t len, uint64_t 
 
 static bool call_patch(const char *name, uint64_t offset, void *replacement,
                        void **orig) {
-    static bs_hook hooks[8];
+    static bs_hook hooks[24];
     static unsigned n;
-    if (n == 8) return refuse(name, offset);
+    if (n == 24) return refuse(name, offset);
     return report(name, offset,
                   bs_hook_install_call(&hooks[n++], at(offset), replacement, orig));
 }
@@ -417,6 +470,105 @@ static void install_damage_memo(bool shadow) {
     say("perf damage_memo shadow=%d", shadow);
 }
 
+/* ---- serial entity loop prefetches ---------------------------------------- */
+
+static const struct pf_site {
+    const char *name;
+    uint64_t call;              /* the BL that is redirected */
+    bs_pf_next next;
+    void (*thunk)(void);
+    bool handles;               /* an id array: needs BS_PREFETCH_HANDLES */
+    struct { uint64_t off; uint32_t len; uint64_t hash; } code[2];  /* loop, callee */
+} PF_SITES[] = {
+    { "prefetch_countries", 0x7d0b9c, BS_PF_NEXT_COUNTRIES, bs_pf_countries_thunk, false,
+      { { 0x7d0b94, 0x1c, 0xb3a0360a44d3e3ecull }, { 0x265480, 0x40, 0xa78336e3b3409d05ull } } },
+    { "prefetch_planets", 0x12b3948, BS_PF_NEXT_PLANET_A, bs_pf_planet_a_thunk, false,
+      { { 0x12b3890, 0x134, 0xc59b8872a64f873aull }, { 0x1295984, 0x40, 0x1160031a21ed8306ull } } },
+    { "prefetch_planets", 0x12b38ec, BS_PF_NEXT_PLANET_C, bs_pf_planet_c_thunk, false,
+      { { 0x12b3890, 0x134, 0xc59b8872a64f873aull }, { 0x12b3fc8, 0x40, 0xebe11a69a1cf1368ull } } },
+    { "prefetch_planets", 0x12b3a7c, BS_PF_NEXT_PLANET_B, bs_pf_planet_b_thunk, false,
+      { { 0x12b39c4, 0x134, 0x1bd05bd6eb84523dull }, { 0x12972b0, 0x40, 0x6737290f83d3fd0eull } } },
+    { "prefetch_planets", 0x12b3a20, BS_PF_NEXT_PLANET_C, bs_pf_planet_c_thunk, false,
+      { { 0x12b39c4, 0x134, 0x1bd05bd6eb84523dull }, { 0x12b3fc8, 0x40, 0xebe11a69a1cf1368ull } } },
+    { "prefetch_ships", 0x7d4244, BS_PF_NEXT_SHIPS, bs_pf_ships_thunk, true,
+      { { 0x7d41e0, 0x68, 0xcecb45739c44c494ull }, { 0x12ce9a0, 0x40, 0x478ee2842d663d32ull } } },
+    { "prefetch_fleets", 0x7d5e1c, BS_PF_NEXT_FLEETS, bs_pf_fleets_thunk, true,
+      { { 0x7d5d9c, 0x84, 0xd4e59fb6086c2735ull }, { 0x1147520, 0x40, 0x66fd59d53f620a5eull } } },
+    { "prefetch_rebuild", 0x7c8704, BS_PF_NEXT_REBUILD, bs_pf_rebuild_thunk, true,
+      { { 0x7c8680, 0x88, 0xd1a3eade65f99abaull }, { 0x8568e8, 0x40, 0x761600ad02e77994ull } } },
+};
+#define PF_COUNT_SITES (sizeof PF_SITES / sizeof *PF_SITES)
+/* The countries loop head, which holds the index and bound the thunk reads. */
+#define PF_COUNTRY_HEAD 0x7d0a10, 0x24, 0x66d119b03f338704ull
+
+static void install_prefetch_all(bool handles) {
+    /* Verify everything first: a patched call changes its loop's hash. */
+    bool ok[PF_COUNT_SITES];
+    for (size_t i = 0; i < PF_COUNT_SITES; i++) {
+        const struct pf_site *s = &PF_SITES[i];
+        ok[i] = bytes_match(s->code[0].off, s->code[0].len, s->code[0].hash) &&
+                bytes_match(s->code[1].off, s->code[1].len, s->code[1].hash) &&
+                (s->next != BS_PF_NEXT_COUNTRIES || bytes_match(PF_COUNTRY_HEAD));
+    }
+    for (size_t i = 0; i < PF_COUNT_SITES; i++) {
+        const struct pf_site *s = &PF_SITES[i];
+        if (s->handles && !handles) continue;
+        P.requested++;
+        if (!ok[i]) refuse(s->name, s->call);
+        else P.prefetch_all |= call_patch(s->name, s->call, (void *)s->thunk,
+                                          &bs_prefetch_next[s->next]);
+    }
+    if (!handles)
+        say("perf prefetch ships/fleets/rebuild skipped: id arrays, set "
+            "BS_PREFETCH_HANDLES=1");
+}
+
+/* ---- per-fleet targeting copy, per-weapon range prefilter ----------------- */
+
+static void install_target_copy2(void) {
+    P.requested++;
+    /* The functions the read-only proof covers. */
+    if (!bytes_match(0x1168758, 0x30, 0xd527572fd4551643ull) ||
+        !bytes_match(0xa62e30, 0x124, 0x8dda27d6973526e7ull) ||
+        !bytes_match(0xa60830, 0xf90, 0xd68623f79babf666ull) ||
+        !bytes_match(0xa617c0, 0x2b8, 0xcfabab4f37df2edcull) ||
+        !bytes_match(0xd99ac0, 0x94, 0x8a204ebfea6ca2acull)) {
+        refuse("no_target_copy2", 0x7c89cc);
+        return;
+    }
+    const bs_hook_status rc = bs_no_target_copy2((uint32_t *)at(0x7c89cc),
+                                                 P.img->text_start, P.img->text_end);
+    if (rc == BS_HOOK_E_STATE) refuse("no_target_copy2", 0x7c89cc);
+    else report("no_target_copy2", 0x7c89cc, rc);
+}
+
+/* A __const value +0x111a78 and its callers use. */
+static bool const_is(uint64_t offset, int64_t want) {
+    int64_t v;
+    memcpy(&v, at(offset), 8);
+    return v == want;
+}
+
+static void install_range_prefilter(bool shadow) {
+    if (!bytes_match(0xd9be84, 0x424, 0xa02dc402a71d7ed1ull) ||
+        !bytes_match(0x204548, 4, 0xad0ddcc4057e985bull) ||
+        !bytes_match(0x20437c, 0x13c, 0xa31151ff72aa098eull) ||
+        !bytes_match(0x20454c, 0xd0, 0xbcc5d556f4b9693eull) ||
+        !bytes_match(0x111a78, 0xe0, 0xbfad75803c37f02aull) ||
+        !const_is(0x30247c0, 10000) || !const_is(0x3024788, 0)) {
+        P.requested++;
+        refuse("range_prefilter", 0xd9be84);
+        return;
+    }
+    bs_range_limits = (bs_limits_fn)(void *)at(0x204548);
+    bs_range_ship_table = (const uint8_t *const *)(const void *)at(0x35aa480);
+    bs_range_null_ship = (const uint8_t *const *)(const void *)at(0x35aa488);
+    bs_range_shadow = shadow;
+    P.range = entry_patch("range_prefilter", 0xd9be84, 0x424, 0xa02dc402a71d7ed1ull,
+                          (void *)bs_range_filter_thunk, &bs_range_orig);
+    say("perf range_prefilter shadow=%d min_cands=%d", shadow, BS_RANGE_MIN_CANDS);
+}
+
 void bs_perf_setup(const bs_image_info *img, bs_perf_log_fn log) {
     P.img = img;
     P.log = log;
@@ -473,6 +625,21 @@ void bs_perf_setup(const bs_image_info *img, bs_perf_log_fn log) {
         if (rc == BS_HOOK_E_STATE) refuse("no_target_copy", 0x844c14);
         else report("no_target_copy", 0x844c14, rc);
     }
+
+    if (on("BS_NO_TARGET_COPY2", on("BS_NO_TARGET_COPY", false))) install_target_copy2();
+
+    const bool range_shadow = on("BS_RANGE_PREFILTER_SHADOW", false);
+    if (range_shadow || on("BS_RANGE_PREFILTER", false))
+        install_range_prefilter(range_shadow);
+
+    /* Opinion caching and phase 2 also ask for this one, which cannot be done. */
+    if (on("BS_TRIGGER_SCOPE_CACHE", opinion || on("BS_PERF_PHASE2", false)) ||
+        on("BS_TRIGGER_SCOPE_SHADOW", false))
+        say("perf trigger_scope_cache not installed: +0xe34b90 also depends on the "
+            "scope instance and logs errors");
+
+    if (on("BS_PREFETCH_ALL", prefetch))
+        install_prefetch_all(on("BS_PREFETCH_HANDLES", false));
 
     if (prefetch) {
         P.requested++;
@@ -531,6 +698,21 @@ void bs_perf_log_stats(const char *why) {
     if (P.prefetch)
         say("stats(%s) perf prefetch calls=%llu", why,
             (unsigned long long)bs_prefetch_calls);
+    if (P.prefetch_all)
+        say("prefetch_all(%s) ships=%llu countries=%llu fleets=%llu rebuild=%llu "
+            "planets=%llu", why, (unsigned long long)bs_prefetch_all_calls[BS_PF_SHIPS],
+            (unsigned long long)bs_prefetch_all_calls[BS_PF_COUNTRIES],
+            (unsigned long long)bs_prefetch_all_calls[BS_PF_FLEETS],
+            (unsigned long long)bs_prefetch_all_calls[BS_PF_REBUILD],
+            (unsigned long long)bs_prefetch_all_calls[BS_PF_PLANETS]);
+    if (P.range) {
+        bs_range_stats r;
+        bs_range_counts(&r);
+        say("range_prefilter(%s) calls=%llu cands_in=%llu cands_kept=%llu "
+            "shadow_mismatches=%llu passed_through=%llu", why, (unsigned long long)r.calls,
+            (unsigned long long)r.cands_in, (unsigned long long)r.cands_kept,
+            (unsigned long long)r.shadow_mismatches, (unsigned long long)r.passed);
+    }
     if (P.chunk) {
         uint64_t calls, clamped;
         bs_chunk_counts(&calls, &clamped);

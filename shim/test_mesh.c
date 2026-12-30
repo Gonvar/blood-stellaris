@@ -359,6 +359,58 @@ static uint32_t times_drawn(uint32_t obj, uint32_t sub) {
     return c;
 }
 
+/* The fields +0x2921688 reads. */
+typedef struct { _Alignas(16) uint8_t raw[0xc0]; } anim;
+
+static void test_instance_anim(bs_mesh_cfg c) {
+    static int32_t size[2] = { 200, 100 };
+    static float palette[4];
+    static anim anims[4];                   /* 200, 200 live, 100, no palette */
+    memset(anims, 0, sizeof anims);
+    for (int i = 0; i < 3; i++) {
+        putp(anims[i].raw, 0x8, &size[i == 2]);
+        putp(anims[i].raw, 0x18, palette);
+        anims[i].raw[0xb8] = 1;
+    }
+    anims[1].raw[0xb8] = 0;
+    putp(anims[1].raw, 0x48, palette);
+    c.inst_anim = true;
+    c.inst_anim_min = 8;
+    for (int refuse = 0; refuse < 2; refuse++) {
+        refuse_instancing = refuse;
+        give_geometry(1, 2);
+        fill_inst(100);
+        for (uint32_t i = 0; i < 100; i++)
+            putp(objects[i].raw, 0x60, &resources[0]);
+        /* 0..39 rigid, 40..79 palette 200, 80..91 palette 100, 92..99 none */
+        for (uint32_t i = 40; i < 80; i++) putp(objects[i].raw, 0x70, &anims[i % 2]);
+        for (uint32_t i = 80; i < 92; i++) putp(objects[i].raw, 0x70, &anims[2]);
+        for (uint32_t i = 92; i < 100; i++) putp(objects[i].raw, 0x70, &anims[3]);
+        objects[0].raw[0x78] = 1;           /* another pass: never instanced */
+        const bs_mesh_stats s = simulate_run(&c);
+        CHECK(restored(100) && !s.anomalies);
+        for (uint32_t i = 1; i < 100; i++)
+            CHECK(times_drawn(i, 0) == 1 && times_drawn(i, 1) == 1);
+        CHECK(s.b3_skip_flags == 1 && !s.b3_skip_anim && !s.b3_skip_small);
+        CHECK(s.b3_groups == (refuse ? 0u : 4u) && s.b3_anim_groups == (refuse ? 0u : 3u));
+        CHECK(s.b3_anim_ships == (refuse ? 0u : 60u));
+    }
+    refuse_instancing = false;
+    give_geometry(1, 1);
+    c.inst_anim_min = 16;                   /* only the animated threshold moves */
+    fill_inst(52);
+    for (uint32_t i = 0; i < 52; i++) putp(objects[i].raw, 0x60, &resources[0]);
+    for (uint32_t i = 40; i < 52; i++) putp(objects[i].raw, 0x70, &anims[0]);
+    bs_mesh_stats s = simulate_run(&c);
+    CHECK(s.b3_groups == 1 && !s.b3_anim_groups && s.b3_skip_small == 12 && ndraws == 52);
+    c.inst_anim = false;
+    fill_inst(52);
+    for (uint32_t i = 0; i < 52; i++) putp(objects[i].raw, 0x60, &resources[0]);
+    for (uint32_t i = 40; i < 52; i++) putp(objects[i].raw, 0x70, &anims[0]);
+    s = simulate_run(&c);
+    CHECK(s.b3_groups == 1 && s.b3_skip_anim == 12 && ndraws == 52);
+}
+
 static void test_instance(void) {
     bs_inst_backend = fake_backend;
     memset(settings, 0, sizeof settings);
@@ -406,6 +458,7 @@ static void test_instance(void) {
     give_geometry(3, 1);                    /* small groups: ordinary path */
     fill_inst(21);
     CHECK(simulate_run(&c).b3_groups == 0 && ncalls == 1 && ndraws == 21);
+    test_instance_anim(c);
     fill_inst(96);                          /* with B2 behind it */
     c.batch = true;
     CHECK(simulate_run(&c).b3_groups == 3 && ndraws == 96);

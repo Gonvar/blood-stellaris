@@ -98,6 +98,11 @@ static struct {
     const uint8_t *pump_flag;
     int32_t share_saved;
     uint64_t deadline_cuts, warp_frames, warp_ticks, n1_frames, share_frames;
+    /* stutter guard; guard and guard_ms are 0 when off */
+    uint32_t guard_ms;
+    bool guard_active;              /* inside a tick the guard armed */
+    uint64_t guard, pump_start;     /* guard_ms in cntvct; last gate "yes" */
+    uint64_t guard_armed, guard_mid, guard_saved, guard_tick_mid, guard_yes, guard_blocked;
 } V;
 
 bool bs_share_active;
@@ -139,6 +144,9 @@ void bs_play_config(void) {
     V.share_min = !(s > 0) ? 0 : s > 0.9 ? 0.9 : s;
     const char *prefer = getenv("BS_PREFER");
     V.speed_first = prefer && strcmp(prefer, "speed") == 0;
+    const long guard = env_long("BS_STUTTER_GUARD_MS", 18);
+    V.guard_ms = V.deadline && V.share_min <= 0 && guard > 0
+                     ? (guard > 1000 ? 1000u : (uint32_t)guard) : 0;
 }
 
 uint32_t bs_play_target_fps(void) { return V.target_fps; }
@@ -163,6 +171,10 @@ bool bs_gov_start(const bs_warp_api *api, uint32_t target_fps, uint32_t min_n,
     V.current_n = 1;
     V.prev_now = V.render_ema = V.nested_render = V.outer_render = 0;
     V.idle_paused = V.idle_speed = V.idle_mp = V.no_tick = 0;
+    V.guard = cnt_hz * V.guard_ms / 1000u;
+    V.guard_active = false;
+    V.pump_start = V.guard_armed = V.guard_mid = V.guard_saved = 0;
+    V.guard_yes = V.guard_blocked = 0;
     V.gov_live = true;
     return true;
 }
@@ -262,7 +274,7 @@ static uint64_t turn_detour(void *idler, float dt) {
     return r;
 }
 
-/* ---- deadline cut and sim share ------------------------------------------ */
+/* ---- deadline cut, sim share and stutter guard --------------------------- */
 
 bool bs_deadline_last(uint32_t index, uint32_t max_n, uint64_t elapsed, uint64_t tick_ema,
                       uint64_t tail, uint64_t budget) {
@@ -296,14 +308,23 @@ uint64_t bs_share_interval(uint64_t budget, uint64_t render_ema, double share) {
 }
 
 /* The pump only draws while ticks_per_turn is 1. The tick loop reads it only
- * between ticks, so lend it that value for the length of one heavy tick. */
+ * between ticks, so lend it that value for the length of one tick: a heavy one
+ * under sim share, any warped one under the stutter guard (the gate then stays
+ * shut until a present is guard_ms old, which a normal tick never reaches). */
 static void tick_enter(void) {
     if (!pthread_main_np()) return;
     V.tick_nested = V.nested_render;
-    if (V.share_min <= 0 || !V.gov_live || !V.warping || *V.ticks_per_turn < 2 ||
-        V.tick_ema + V.render_ema <= V.cut_budget)
-        return;
-    V.share_interval = bs_share_interval(V.cut_budget, V.render_ema, V.share_min);
+    V.pump_start = 0;
+    if (!V.gov_live || !V.warping || *V.ticks_per_turn < 2) return;
+    if (V.share_min > 0) {
+        if (V.tick_ema + V.render_ema <= V.cut_budget) return;
+        V.share_interval = bs_share_interval(V.cut_budget, V.render_ema, V.share_min);
+    } else {
+        if (!V.guard || !V.deadline_live) return;
+        V.guard_active = true;
+        V.guard_armed++;
+        V.guard_tick_mid = V.guard_mid;
+    }
     V.share_saved = *V.ticks_per_turn;
     *V.ticks_per_turn = 1;
     bs_share_active = true;
@@ -315,6 +336,11 @@ static void tick_exit(uint64_t elapsed) {
         *V.ticks_per_turn = V.share_saved;
         bs_share_active = false;
     }
+    if (V.guard_active) {
+        V.guard_saved += V.guard_mid != V.guard_tick_mid;
+        V.guard_active = false;
+    }
+    V.pump_start = 0;
     const uint64_t nested = V.nested_render - V.tick_nested;
     const uint64_t cost = elapsed > nested ? elapsed - nested : 0;
     V.tick_ema = V.tick_ema ? (V.tick_ema * 3 + cost) / 4 : cost;
@@ -323,18 +349,30 @@ static void tick_exit(uint64_t elapsed) {
 /*
  * A "yes" does not guarantee a frame: the call site has conditions of its own,
  * and a rejected yes leaves last_present where it was. So a yes is also claimed
- * here, for one frame budget, or every following call would be a yes too.
+ * here, for one frame budget (the guard: one guard window), or every following
+ * call would be a yes too.
  */
 bool bs_play_share_gate(void) {
     const uint64_t now = cntvct();
-    if (now < V.share_next || now - V.last_present < V.share_interval) return false;
+    const bool guard = V.guard_active;
+    if (now < V.share_next || now - V.last_present < (guard ? V.guard : V.share_interval))
+        return false;
     if (V.pump_flag && !*V.pump_flag) {
-        V.share_blocked++;
+        if (guard) V.guard_blocked++;
+        else V.share_blocked++;
         return false;
     }
-    V.share_next = now + V.budget;
-    V.share_yes++;
+    V.share_next = now + (guard ? V.guard : V.budget);
+    V.pump_start = now;
+    if (guard) V.guard_yes++;
+    else V.share_yes++;
     return true;
+}
+
+void bs_play_guard_counts(uint64_t *armed, uint64_t *mid_renders, uint64_t *saved) {
+    *armed = V.guard_armed;
+    *mid_renders = V.guard_mid;
+    *saved = V.guard_saved;
 }
 
 void bs_play_test_deadline(uint32_t max_n, double share, uint64_t tick_ema,
@@ -430,10 +468,17 @@ void bs_play_render(bs_render_fn orig, void *idler, uint64_t run_sim) {
         }
     }
     const uint64_t before = V.presents;
+    const bool nested = atomic_load_explicit(&bs_tick_depth, memory_order_relaxed) > 0;
+    /* A pump frame is a whole nested Idle (events, GUI update, then Render):
+     * charge it from the gate's "yes", or the tick cost absorbs the rest. */
+    const uint64_t start = nested && V.pump_start ? V.pump_start : t0;
+    V.pump_start = 0;
     orig(idler, run_sim);
-    const uint64_t cost = cntvct() - t0;
-    if (atomic_load_explicit(&bs_tick_depth, memory_order_relaxed) > 0) {
-        V.nested_render += cost;
+    const uint64_t end = cntvct();
+    const uint64_t cost = end - t0;
+    if (nested) {
+        V.nested_render += end - start;
+        V.pump_start = 0;       /* a yes from inside the frame is rejected */
     } else {
         V.outer_render += cost;
         if (V.presents != before)
@@ -450,6 +495,8 @@ static void note_present(uint64_t now) {
         V.turn_end = 0;
     }
     V.last_present = now;
+    if (V.guard_active) V.guard_mid++;
+    else V.share_frames += bs_share_active;
 }
 
 void bs_play_test_turn_end(uint64_t now) { V.turn_end = now; }
@@ -466,7 +513,6 @@ static void present_detour(void *gfx) {
     if (swaps) {
         const uint64_t now = cntvct();
         V.presents++;
-        V.share_frames += bs_share_active;
         note_present(now);
         bs_fps_frame(&g_fps, now);
         bs_gl_frame(&g_fps, now, V.game_paused);
@@ -605,15 +651,17 @@ void bs_play_setup(const bs_image_info *img, void *blood, bool builtin_hooks,
         V.events_live = call_patch("event_coalesce", 0x971154, EVENT_SITES,
                                    COUNT_OF(EVENT_SITES), (void *)poll_detour,
                                    &poll_orig);
-    if (V.gov_live && V.share_min > 0 &&
+    if (V.gov_live && (V.share_min > 0 || (V.guard && V.deadline_live)) &&
         verified(PUMP_FLAG_SITES, COUNT_OF(PUMP_FLAG_SITES)))
         V.pump_flag = (const uint8_t *)img->base + PUMP_FLAG_OFFSET;
     if (V.gov_live && (V.deadline_live || V.share_min > 0)) {
         bs_tick_enter_hook = tick_enter;
         bs_tick_exit_hook = tick_exit;
-        say("governor: deadline_cut=%d sim_share_min=%.2f prefer=%s budget_ms=%.2f",
-            V.deadline_live, V.share_min, V.speed_first ? "speed" : "fps",
-            (double)V.cut_budget * 1e3 / (double)V.cnt_hz);
+        say("governor: deadline_cut=%d sim_share_min=%.2f prefer=%s budget_ms=%.2f "
+            "stutter_guard_ms=%u", V.deadline_live, V.share_min,
+            V.speed_first ? "speed" : "fps",
+            (double)V.cut_budget * 1e3 / (double)V.cnt_hz,
+            V.deadline_live ? V.guard_ms : 0);
     }
     if (V.no_idle_sleep) {
         V.app_active = app_is_active;
@@ -677,6 +725,12 @@ void bs_play_log_stats(const char *why) {
             (unsigned long long)V.n1_frames, (unsigned long long)V.share_frames,
             (unsigned long long)V.share_yes, (unsigned long long)V.share_blocked,
             (double)V.tail_ema * 1e3 / (double)V.cnt_hz);
+    if (V.handle && V.guard && V.deadline_live)
+        say("stutter_guard(%s) armed_ticks=%llu mid_renders=%llu saved_hitches=%llu "
+            "gate_yes=%llu gate_blocked=%llu guard_ms=%u", why,
+            (unsigned long long)V.guard_armed, (unsigned long long)V.guard_mid,
+            (unsigned long long)V.guard_saved, (unsigned long long)V.guard_yes,
+            (unsigned long long)V.guard_blocked, V.guard_ms);
     if (V.limiter_live || V.save_wait_live)
         say("idle_sleep(%s) skipped=%llu passed=%llu save_wait_sleeps=%llu "
             "save_wait_ms=%.1f", why, (unsigned long long)V.sleep_skipped,
@@ -688,7 +742,7 @@ void bs_play_log_stats(const char *why) {
 }
 
 void bs_play_shutdown(void) {
-    V.gov_live = V.warping = bs_share_active = false;
+    V.gov_live = V.warping = bs_share_active = V.guard_active = false;
     if (V.handle) V.api.free(V.handle);
     V.handle = 0;
 }

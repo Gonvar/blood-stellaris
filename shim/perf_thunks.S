@@ -192,3 +192,136 @@ _bs_poll_cut_thunk:
     adrp    x16, _bs_deadline_next@PAGE
     ldr     x16, [x16, _bs_deadline_next@PAGEOFF]
     br      x16
+
+// ---- 8-ahead prefetch in the other serial entity loops ----------------------
+// Each sits on a BL inside the loop. Only x9-x17 and flags are touched (dead at
+// a call boundary; no callee takes an argument in them). Every load repeats one
+// the game makes 8 iterations later, behind the same bounds checks. All of these
+// loops run on the main thread, so the counters are plain.
+
+.macro PF_COUNT kind
+    adrp    x16, _bs_prefetch_all_calls@PAGE
+    add     x16, x16, _bs_prefetch_all_calls@PAGEOFF
+    ldr     x17, [x16, #(8 * \kind)]
+    add     x17, x17, #1
+    str     x17, [x16, #(8 * \kind)]
+.endm
+
+.macro PF_NEXT slot
+    adrp    x16, _bs_prefetch_next@PAGE
+    add     x16, x16, _bs_prefetch_next@PAGEOFF
+    ldr     x16, [x16, #(8 * \slot)]
+    br      x16
+.endm
+
+// x11 = the object whose id is w10, looked up in the table at [\global], as the
+// game's loop does it. Branches to 1f when there is none.
+.macro PF_RESOLVE global
+    ldr     x11, [\global]
+    cbz     x11, 1f
+    and     x12, x10, #0xffffff
+    ldr     w13, [x11, #0x20]
+    cmp     w12, w13
+    b.hs    1f
+    ldr     x11, [x11, #0x18]
+    add     x11, x11, x12, lsl #4
+    ldr     x11, [x11, #0x8]
+    cbz     x11, 1f
+.endm
+
+.macro THUNK name
+    .globl  \name
+    .private_extern \name
+    .p2align 4
+\name:
+.endm
+
+// BL +0x7d0b9c. Country pointer array [x19+0x1010], index x26, count [x19+0x18].
+THUNK _bs_pf_countries_thunk
+    PF_COUNT 1
+    add     x9, x26, #8
+    ldr     x10, [x19, #0x18]
+    cmp     x9, x10
+    b.hs    1f
+    ldr     x10, [x19, #0x1010]
+    ldr     x10, [x10, x9, lsl #3]
+    prfm    pldl1keep, [x10]
+    prfm    pldl1keep, [x10, #0x1ed0]
+    prfm    pldl1keep, [x10, #0x2000]
+    prfm    pldl1keep, [x10, #0x2e18]
+    prfm    pldl1keep, [x10, #0x2f40]
+    prfm    pldl1keep, [x10, #0x36f8]
+    prfm    pldl1keep, [x10, #0x3700]
+1:  PF_NEXT 0
+
+// The serial planet loops +0x12b3890 / +0x12b39c4: pointer array [x21+8], byte
+// offset x27, end x24. One thunk per callee.
+.macro PLANET name, slot
+THUNK \name
+    PF_COUNT 4
+    add     x9, x27, #64
+    cmp     x9, x24
+    b.hs    1f
+    ldr     x10, [x21, #0x8]
+    ldr     x10, [x10, x9]
+    prfm    pldl1keep, [x10]
+    prfm    pldl1keep, [x10, #0xd0]
+    prfm    pldl1keep, [x10, #0x2f0]
+    prfm    pldl1keep, [x10, #0x598]
+1:  PF_NEXT \slot
+.endm
+PLANET _bs_pf_planet_a_thunk, 1
+PLANET _bs_pf_planet_b_thunk, 2
+PLANET _bs_pf_planet_c_thunk, 3
+
+// BL +0x7d4244. Ship ids [x19+0x1300], index x24, count x22, table [x25].
+THUNK _bs_pf_ships_thunk
+    PF_COUNT 0
+    add     x9, x24, #8
+    cmp     x9, x22
+    b.hs    1f
+    ldr     x10, [x19, #0x1300]
+    ldr     w10, [x10, x9, lsl #2]
+    PF_RESOLVE x25
+    prfm    pldl1keep, [x11]
+    prfm    pldl1keep, [x11, #0x100]
+    prfm    pldl1keep, [x11, #0x558]
+1:  PF_NEXT 4
+
+// BL +0x7d5e1c. Fleet ids [x19+0x1428], byte offset x23, end x22, table [x27].
+THUNK _bs_pf_fleets_thunk
+    PF_COUNT 2
+    add     x9, x23, #32
+    cmp     x9, x22
+    b.hs    1f
+    ldr     x10, [x19, #0x1428]
+    ldr     w10, [x10, x9]
+    PF_RESOLVE x27
+    prfm    pldl1keep, [x11]
+    prfm    pldl1keep, [x11, #0x328]
+    prfm    pldl1keep, [x11, #0x11c8]
+    prfm    pldl1keep, [x11, #0x1298]
+1:  PF_NEXT 5
+
+// BL +0x7c8704. Ship ids at x24, x25 bytes left, table [x26].
+THUNK _bs_pf_rebuild_thunk
+    PF_COUNT 3
+    cmp     x25, #32
+    b.ls    1f
+    ldr     w10, [x24, #32]
+    PF_RESOLVE x26
+    prfm    pldl1keep, [x11]
+1:  PF_NEXT 6
+
+// ---- per-weapon range prefilter (+0xd9be84) ---------------------------------
+// The game function returns through x8; hand it to C as a fifth argument.
+THUNK _bs_range_filter_thunk
+    mov     x4, x8
+    b       _bs_range_filter
+
+// Call the original with x8 = the fifth argument.
+THUNK _bs_range_call
+    mov     x8, x4
+    adrp    x16, _bs_range_orig@PAGE
+    ldr     x16, [x16, _bs_range_orig@PAGEOFF]
+    br      x16

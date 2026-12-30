@@ -10,6 +10,14 @@
  *   BS_PREFETCH       8-ahead prefetch in the per-ship weapon loop
  *   BS_OPINION_CACHE  per-tick CCountry::GetOpinion memo
  *   BS_NO_TARGET_COPY no per-ship deep copy of the fleet's targeting data
+ *   BS_NO_TARGET_COPY2  nor the per-fleet one before the missile update
+ *                     (defaults to BS_NO_TARGET_COPY)
+ *   BS_PREFETCH_ALL   prefetch in the daily country and planet loops
+ *                     (defaults to BS_PREFETCH)
+ *   BS_PREFETCH_HANDLES  also in the ship, fleet and ship-list loops, which
+ *                     walk id arrays rather than pointer arrays
+ *   BS_RANGE_PREFILTER  drop far-off weapon targets before the game scans them
+ *   BS_RANGE_PREFILTER_SHADOW  only compare it with the original (wins)
  *   BS_CHUNK_OPT      ship-update chunk size BS_SHIP_CHUNK (default 16)
  *   BS_TARGET_MEMO    per-tick target-data memo, fill forced serial
  *   BS_TARGET_MEMO_SHADOW  the memo only compared with the original (wins)
@@ -74,6 +82,10 @@ void bs_opinion_bypass_counts(uint64_t out[BS_OPINION_BYPASS_KINDS]);
 bs_hook_status bs_no_target_copy(uint32_t *site, uintptr_t code_start,
                                  uintptr_t code_end);
 
+/* In-place 14-word patch; `site` = game +0x7c89cc. E_STATE: bytes differ. */
+bs_hook_status bs_no_target_copy2(uint32_t *site, uintptr_t code_start,
+                                  uintptr_t code_end);
+
 /* The deadline governor sets these (play.c); used by perf_thunks.S. */
 extern uint32_t (*bs_deadline_is_last)(uint32_t index);
 extern void *bs_deadline_next;                  /* the hooked event poll */
@@ -118,6 +130,28 @@ extern bool bs_damage_shadow;
 void bs_damage(void *ship, uint64_t *io, const uint64_t *ctx, uint64_t key, void *weapon);
 void bs_damage_counts(uint64_t *hits, uint64_t *misses, uint64_t *mismatches);
 
+/* ---- per-weapon range prefilter (+0xd9be84), battle_opt.c ---------------- */
+
+#define BS_RANGE_MIN_CANDS 64               /* at or below: untouched */
+#define BS_RANGE_MAX_CANDS 16384            /* above: untouched */
+typedef struct {
+    const int32_t *idx, *idx_end;           /* candidate indices, in order */
+    const uint8_t *ship, *ship_end;         /* 64 B: +0x10 x, +0x18 y */
+    const uint8_t *tgt, *tgt_end;
+} bs_ranges;
+/* +0x204548: {min^2, max^2} in 1e5 fixed point. */
+typedef void (*bs_limits_fn)(int64_t out[2], const void *ship, const void *weapon);
+extern bs_limits_fn bs_range_limits;
+extern const uint8_t *const *bs_range_ship_table;   /* the game's globals */
+extern const uint8_t *const *bs_range_null_ship;
+extern void *bs_range_orig;                 /* +0xd9be84 */
+extern bool bs_range_shadow;
+void bs_range_filter(void *self, void *weapon, void *ctx, const bs_ranges *r, void *out);
+typedef struct {
+    uint64_t calls, passed, cands_in, cands_kept, shadow_mismatches;
+} bs_range_stats;
+void bs_range_counts(bs_range_stats *out);
+
 /* perf_thunks.S */
 extern const uint64_t *bs_modscan_defs_slot;    /* the game's definition-table global */
 int64_t bs_fast_modscan(const void *obj, const void *table, uint32_t id);
@@ -125,5 +159,25 @@ extern void *bs_weapon_orig;
 extern uint64_t bs_prefetch_calls;
 void bs_weapon_prefetch_thunk(void);            /* BL-site only: reads x8, x20, x22 */
 void bs_poll_cut_thunk(void);                   /* BL +0x971154: w20, may set w21 */
+
+/* BL-site only, like the weapon thunk; see each one for the registers it reads. */
+typedef enum {
+    BS_PF_SHIPS, BS_PF_COUNTRIES, BS_PF_FLEETS, BS_PF_REBUILD, BS_PF_PLANETS, BS_PF_KINDS
+} bs_pf_kind;
+typedef enum {
+    BS_PF_NEXT_COUNTRIES, BS_PF_NEXT_PLANET_A, BS_PF_NEXT_PLANET_B, BS_PF_NEXT_PLANET_C,
+    BS_PF_NEXT_SHIPS, BS_PF_NEXT_FLEETS, BS_PF_NEXT_REBUILD, BS_PF_NEXTS
+} bs_pf_next;
+extern uint64_t bs_prefetch_all_calls[BS_PF_KINDS];
+extern void *bs_prefetch_next[BS_PF_NEXTS];
+void bs_pf_countries_thunk(void);
+void bs_pf_planet_a_thunk(void);
+void bs_pf_planet_b_thunk(void);
+void bs_pf_planet_c_thunk(void);
+void bs_pf_ships_thunk(void);
+void bs_pf_fleets_thunk(void);
+void bs_pf_rebuild_thunk(void);
+void bs_range_filter_thunk(void);               /* replaces +0xd9be84 (x8 result) */
+void bs_range_call(void *self, void *weapon, void *ctx, const bs_ranges *r, void *out);
 
 #endif

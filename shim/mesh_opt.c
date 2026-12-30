@@ -513,9 +513,16 @@ void bs_mesh_log_stats(const char *why) {
             if (w < 0 || (size_t)w >= sizeof diff - used_diff) break;
             used_diff += (size_t)w;
         }
-        say("mesh_batch(%s) b3_skip_small=%llu b3_skip_anim=%llu b3_skip_custom=%llu "
-            "b3_skip_other=%llu b3_custom_diff=%s", why,
+        say("mesh_batch(%s) b3_anim_calls=%llu b3_anim_recs=%llu b3_anim_groups=%llu "
+            "b3_anim_ships=%llu b3_anim_progs_ok=%llu b3_anim_progs_fallback=%llu", why,
+            (unsigned long long)b3.anim_calls, (unsigned long long)b3.anim_recs,
+            (unsigned long long)s->b3_anim_groups, (unsigned long long)s->b3_anim_ships,
+            (unsigned long long)b3.anim_progs_ok,
+            (unsigned long long)b3.anim_progs_fallback);
+        say("mesh_batch(%s) b3_skip_small=%llu b3_skip_anim=%llu b3_skip_flags=%llu "
+            "b3_skip_custom=%llu b3_skip_other=%llu b3_custom_diff=%s", why,
             (unsigned long long)s->b3_skip_small, (unsigned long long)s->b3_skip_anim,
+            (unsigned long long)s->b3_skip_flags,
             (unsigned long long)s->b3_skip_custom, (unsigned long long)s->b3_skip_other, diff);
     }
 }
@@ -532,6 +539,7 @@ static const site SITES[] = {
     { SPHERE_OFFSET, 0xdc, 0xb6d9e10599ff60ull },
     { BOUNDS_OFFSET, 0xf8, 0x2e21c35f0e47ffaeull },
     { 0x2533970, 0x124, 0x25cae8e877d8caf7ull },            /* camera constants */
+    { 0x2921688, 0x38, 0x6b6963461845fd14ull },             /* bone palette getter */
 };
 
 static bool verified(const bs_image_info *img) {
@@ -580,6 +588,9 @@ void bs_mesh_setup(const bs_image_info *img, bs_mesh_log_fn log) {
         .batch = on("BS_MESH_BATCH") || on("BS_MESH_SUBMESH_SORT"),
         .inst = on("BS_MESH_INSTANCE"),
         .inst_min = (uint32_t)env_num("BS_MESH_INSTANCE_MIN", 8),
+        .inst_anim = env_num("BS_MESH_INST_ANIM", 1) != 0,
+        .inst_anim_only_rigid = on("BS_MESH_INST_ANIM_ONLY_RIGID"),
+        .inst_anim_min = (uint32_t)env_num("BS_MESH_INST_ANIM_MIN_GROUP", 8),
         .lod_px = (float)env_num("BS_MESH_LOD_PX", 2.5),
         /* An explicit pixel threshold selects pixel mode. */
         .lod_ratio = px && *px ? 0.0f : (float)env_num("BS_MESH_LOD_RATIO", 0.0018),
@@ -623,9 +634,10 @@ void bs_mesh_setup(const bs_image_info *img, bs_mesh_log_fn log) {
         else M.cfg.inst = false;
     }
     say("mesh_opt layer1@0x%llx verified and installed (sort=%d lod=%d census=%d batch=%d "
-        "lod_ratio=%.4f lod_px=%.2f lod_min=%u max_r=%.2f max_draws=%u)", CALL_OFFSET,
-        cfg.sort, cfg.lod, cfg.census, cfg.batch, cfg.lod_ratio, cfg.lod_px, cfg.lod_min,
-        cfg.lod_max_r, cfg.max_draws);
+        "lod_ratio=%.4f lod_px=%.2f lod_min=%u max_r=%.2f max_draws=%u inst_anim=%d "
+        "anim_min=%u anim_only_rigid=%d)", CALL_OFFSET, cfg.sort, cfg.lod, cfg.census,
+        cfg.batch, cfg.lod_ratio, cfg.lod_px, cfg.lod_min, cfg.lod_max_r, cfg.max_draws,
+        cfg.inst && cfg.inst_anim, cfg.inst_anim_min, cfg.inst_anim_only_rigid);
 }
 
 void bs_mesh_counts(unsigned *requested, unsigned *installed) {

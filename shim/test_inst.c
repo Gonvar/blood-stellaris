@@ -412,10 +412,188 @@ static void test_real_shaders(void) {
     CGLDestroyPixelFormat(format);
 }
 
+/* The shape of VertexPdxMeshStandardSkinned: a bone palette in UNIFORM2, blend
+ * attributes, WorldMatrix applied after skinning and its [3][3] read back. */
+static const char VS_SKIN[] = HEAD
+    "uniform vec4 UNIFORM2[200];\n"
+    "mat4 bone(int n) { return mat4(UNIFORM2[4 * n], UNIFORM2[1 + 4 * n], "
+    "UNIFORM2[2 + 4 * n], UNIFORM2[3 + 4 * n]); }\n"
+    "attribute vec3 in_POSITION;\nattribute vec4 in_BLENDINDICES;\n"
+    "attribute vec3 in_BLENDWEIGHT;\nvarying vec2 v_uv;\n"
+    "void main() {\n"
+    "    vec4 w = vec4( in_BLENDWEIGHT, 1.0 - in_BLENDWEIGHT.x - in_BLENDWEIGHT.y"
+    " - in_BLENDWEIGHT.z );\n"
+    "    vec4 p = vec4( 0.0 );\n"
+    "    for( int i = 0; i < 4; ++i )\n"
+    "        p += bone( int( in_BLENDINDICES[i] ) ) * vec4( in_POSITION, 1.0 ) * w[i];\n"
+    "    vec4 world = WorldMatrix * p;\n"
+    "    v_uv = vec2( 0.5 ) + 0.0 * (world / WorldMatrix[3][3]).xy;\n"
+    "    gl_Position = ViewProjectionMatrix * world;\n}\n";
+
+/* The program that has the instance attributes. */
+static GLuint find_clone(void) {
+    for (GLuint p = 1; p < 512; p++)
+        if (glIsProgram(p) && glGetAttribLocation(p, "bs_inst_m0") >= 0) return p;
+    return 0;
+}
+
+static void test_skinned(void) {
+    const CGLPixelFormatAttribute attrs[] = {
+        kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_Legacy,
+        kCGLPFAColorSize, (CGLPixelFormatAttribute)32, (CGLPixelFormatAttribute)0 };
+    CGLPixelFormatObj format = NULL;
+    CGLContextObj ctx = NULL;
+    GLint count = 0;
+    CHECK(!CGLChoosePixelFormat(attrs, &format, &count) && format);
+    CHECK(format && !CGLCreateContext(format, NULL, &ctx) && ctx);
+    if (!ctx) return;
+    CGLSetCurrentContext(ctx);
+
+    GLuint fbo, color, vb, ib, tex;
+    glGenFramebuffersEXT(1, &fbo);
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, fbo);
+    glGenRenderbuffersEXT(1, &color);
+    glBindRenderbufferEXT(GL_RENDERBUFFER_EXT, color);
+    glRenderbufferStorageEXT(GL_RENDERBUFFER_EXT, GL_RGBA8, BIG, BIG);
+    glFramebufferRenderbufferEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT,
+                                 GL_RENDERBUFFER_EXT, color);
+    glViewport(0, 0, BIG, BIG);
+
+    /* Four small quads, each moved by its own bone: the last four of 50, so a
+     * truncated palette loses them. position, indices, weights */
+    static float v[16][10];
+    static unsigned short index[24];
+    static const float corner[4][2] = { { -1, -1 }, { 1, -1 }, { 1, 1 }, { -1, 1 } };
+    for (int q = 0; q < 4; q++) {
+        for (int k = 0; k < 4; k++) {
+            float *p = v[4 * q + k];
+            p[0] = 0.04f * corner[k][0];
+            p[1] = 0.04f * corner[k][1];
+            p[3] = (float)(46 + q);
+            p[7] = 1.0f;
+        }
+        static const int tri[] = { 0, 1, 2, 0, 2, 3 };
+        for (int k = 0; k < 6; k++) index[6 * q + k] = (unsigned short)(4 * q + tri[k]);
+    }
+    glGenBuffers(1, &vb);
+    glBindBuffer(GL_ARRAY_BUFFER, vb);
+    glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW);
+    glGenBuffers(1, &ib);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof index, index, GL_STATIC_DRAW);
+    static const struct { const char *name; GLuint at; int size; size_t offset; } in[] = {
+        { "in_POSITION", 0, 3, 0 }, { "in_BLENDINDICES", 5, 4, 12 },
+        { "in_BLENDWEIGHT", 6, 3, 28 } };
+
+    static const unsigned char green[4] = { 0, 255, 0, 255 };
+    glActiveTexture(GL_TEXTURE3);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, green);
+
+    static const char FS_SKIN[] = HEAD
+        "uniform sampler2D Diffuse;\nvarying vec2 v_uv;\n"
+        "void main() { gl_FragColor = texture2D( Diffuse, v_uv ); }\n";
+    const GLuint ship = glCreateProgram();
+    glAttachShader(ship, shader(GL_VERTEX_SHADER, VS_SKIN));
+    glAttachShader(ship, shader(GL_FRAGMENT_SHADER, FS_SKIN));
+    for (int i = 0; i < 3; i++) {
+        glBindAttribLocation(ship, in[i].at, in[i].name);
+        glVertexAttribPointer(in[i].at, in[i].size, GL_FLOAT, 0, sizeof v[0],
+                              (const void *)in[i].offset);
+        glEnableVertexAttribArray(in[i].at);
+    }
+    glLinkProgram(ship);
+    GLint ok = 0;
+    glGetProgramiv(ship, GL_LINK_STATUS, &ok);
+    CHECK(ok);
+
+    static const float at[SHIPS][2] = {
+        { -0.6f, -0.6f }, { 0.6f, -0.6f }, { 0.0f, 0.0f }, { -0.6f, 0.6f }, { 0.6f, 0.6f } };
+    static bs_mesh_rec fleet[SHIPS];
+    for (int i = 0; i < SHIPS; i++) pose(fleet[i].m, at[i][0], at[i][1], 0.3f * (float)i);
+    static float bones[200][4];
+    while (glGetError() != GL_NO_ERROR) {}
+    bs_inst_reset();
+
+    /* Two animation frames: the second also checks that changes are copied. */
+    for (int frame = 0; frame < 2; frame++) {
+        for (int b = 0; b < 50; b++) {
+            float m[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+            const int q = b - 46;
+            m[12] = 0.13f * corner[q & 3][0] * (frame ? 1.4f : 1.0f);
+            m[13] = 0.13f * corner[q & 3][1];
+            memcpy(bones[4 * b], m, sizeof m);
+        }
+        upload(ship, fleet[0].m);
+        glUniform4fv(glGetUniformLocation(ship, "UNIFORM2[0]"), 200, bones[0]);
+
+        static unsigned char one[BIG * BIG * 4], inst[BIG * BIG * 4];
+        glClearColor(1, 0, 1, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        const GLint world = glGetUniformLocation(ship, "UNIFORM1[0]");
+        for (int i = 0; i < SHIPS; i++) {
+            glUniform4fv(world, 4, fleet[i].m);
+            glDrawElements(GL_TRIANGLES, 24, GL_UNSIGNED_SHORT, NULL);
+        }
+        glReadPixels(0, 0, BIG, BIG, GL_RGBA, GL_UNSIGNED_BYTE, one);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glUniform4fv(world, 4, fleet[0].m);
+        bs_inst_begin(fleet, SHIPS);
+        bs_inst_anim_group(false);
+        glDrawElements(GL_TRIANGLES, 24, GL_UNSIGNED_SHORT, NULL);
+        bs_inst_after_draw(GL_TRIANGLES, 24, 0);
+        CHECK(bs_inst_end());
+        glReadPixels(0, 0, BIG, BIG, GL_RGBA, GL_UNSIGNED_BYTE, inst);
+        int drawn = 0, differ = 0;
+        for (int i = 0; i < BIG * BIG * 4; i += 4) {
+            drawn += !(one[i] == 255 && one[i + 1] == 0 && one[i + 2] == 255);
+            differ += memcmp(one + i, inst + i, 4) != 0;
+        }
+        CHECK(drawn > 300 && differ == 0);
+
+        const GLuint clone = find_clone();
+        CHECK(clone && clone != ship);
+        int copied = 0;
+        for (int e = 0; clone && e < 200; e++) {
+            char name[24];
+            snprintf(name, sizeof name, "UNIFORM2[%d]", e);
+            float got[4] = { 0 };
+            const GLint where = glGetUniformLocation(clone, name);
+            if (where >= 0) glGetUniformfv(clone, where, got);
+            copied += where >= 0 && !memcmp(got, bones[e], sizeof got);
+        }
+        CHECK(copied == 200);
+        CHECK(glGetError() == GL_NO_ERROR);
+        printf("test_inst: skinned frame %d pixels drawn=%d differing=%d bone vec4s "
+               "copied=%d/200\n", frame, drawn, differ, copied);
+    }
+
+    bs_inst_stats s;
+    bs_inst_get_stats(&s);
+    CHECK(s.progs_ok == 1 && s.anim_progs_ok == 1 && !s.anim_progs_fallback &&
+          s.calls == 2 && s.anim_calls == 2 && s.anim_recs == 2 * (SHIPS - 1) &&
+          !s.gl_errors && !s.mismatches);
+    /* Rigid-only: a skinned program is left to stock draws. */
+    upload(ship, fleet[0].m);
+    bs_inst_begin(fleet, SHIPS);
+    bs_inst_anim_group(true);
+    bs_inst_after_draw(GL_TRIANGLES, 24, 0);
+    CHECK(!bs_inst_end());
+    bs_inst_get_stats(&s);
+    CHECK(s.calls == 2 && glGetError() == GL_NO_ERROR);
+    bs_inst_reset();
+    CGLSetCurrentContext(NULL);
+    CGLDestroyContext(ctx);
+    CGLDestroyPixelFormat(format);
+}
+
 int main(void) {
     test_rewrite();
     test_real_shaders();
     test_gl();
+    test_skinned();
     printf("test_inst: %s\n", failures ? "FAIL" : "PASS");
     return failures != 0;
 }

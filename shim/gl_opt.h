@@ -20,6 +20,7 @@
  *                     frame with the accumulated time step
  *   BS_EMITTER_GUARD  1 = before each particle draw, drop queued emitters that
  *                     are no longer live emitter objects (crash guard)
+ *   BS_ICON_HZ        not supported: any value only logs why (see gl_opt.c)
  */
 #ifndef BS_GL_OPT_H
 #define BS_GL_OPT_H

@@ -1,5 +1,5 @@
 /*
- * Phase 6 / B3: instanced drawing of identical rigid ships on GL 2.1.
+ * Phase 6 / B3: instanced drawing of identical ships on GL 2.1.
  *
  * gfx_glsl_builder turns a float4x4 constant into
  *     #define WorldMatrix mat4(UNIFORM1[a], UNIFORM1[b], UNIFORM1[c], UNIFORM1[d])
@@ -11,6 +11,11 @@
  * draw call the other ships are drawn with the clone, on the same buffers,
  * textures and state. Anything that does not fit makes bs_inst_end() return
  * false, and the caller draws those ships the ordinary way.
+ *
+ * Animated ships (Phase 7A): the consumer's only use of object+0x70 is to upload
+ * the bone palette (UNIFORM2, constant buffer slot 2) before the draw. The
+ * representative's upload is copied to the clone like every other uniform, so
+ * instances of a skinned ship move and turn on their own but share its pose.
  *
  * Env: BS_DUMP_SHADERS=dir writes each program's original and rewritten source.
  * Main thread only.
@@ -41,6 +46,9 @@ bool bs_inst_rewrite(const char *vs, const char *fs, char *out, size_t cap,
 void bs_inst_begin(const bs_mesh_rec *recs, uint32_t n);
 /* True if every draw since begin was followed by the other n - 1 ships. */
 bool bs_inst_end(void);
+/* Call after begin for a group of animated objects: it is counted apart, and with
+ * rigid_only a program that reads the bone palette is not instanced. */
+void bs_inst_anim_group(bool rigid_only);
 
 /* Called after each of the game's indexed draws (type GL_UNSIGNED_SHORT,
  * index offset 0); does nothing outside begin/end. */
@@ -56,7 +64,11 @@ bool bs_inst_gl_draw(uint32_t mode, int32_t count, const bs_mesh_rec *recs, uint
 bool bs_inst_install(const bs_image_info *img, void (*log)(const char *line));
 
 typedef struct {
-    uint64_t calls, recs, progs_ok, progs_fallback, gl_errors, mismatches;
+    uint64_t calls, recs, progs_ok, progs_fallback, gl_errors, mismatches,
+        /* calls and instances for animated groups (also in calls and recs) */
+        anim_calls, anim_recs,
+        /* programs that read the bone palette (also in progs_*) */
+        anim_progs_ok, anim_progs_fallback;
 } bs_inst_stats;
 void bs_inst_get_stats(bs_inst_stats *out);
 void bs_inst_reset(void);       /* stats and cached programs; the tests use it */

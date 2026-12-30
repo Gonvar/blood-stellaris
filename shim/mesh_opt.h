@@ -14,6 +14,11 @@
  *   BS_MESH_BATCH_MIN smallest group drawn sub-mesh first (4)
  *   BS_MESH_INSTANCE  1 = draw identical rigid ships instanced (B3, mesh_inst.h)
  *   BS_MESH_INSTANCE_MIN smallest group drawn instanced (8)
+ *   BS_MESH_INST_ANIM 0 = leave animated objects (+0x70) out of instancing (1);
+ *                     instances of a skinned ship share one pose
+ *   BS_MESH_INST_ANIM_MIN_GROUP smallest animated group drawn instanced (8)
+ *   BS_MESH_INST_ANIM_ONLY_RIGID 1 = animated objects are instanced only if the
+ *                     shader does not read the bone palette
  *   BS_MESH_LOD       1 = drop small records when more than BS_MESH_LOD_MIN
  *                     are queued
  *   BS_MESH_LOD_RATIO bounding radius / camera distance to drop below (0.0018)
@@ -62,6 +67,8 @@ typedef struct {
     bool sort, lod, census, batch, inst;
     float lod_px, lod_ratio, lod_max_r, height;   /* lod_ratio > 0 wins over lod_px */
     uint32_t lod_min, max_draws, batch_min, inst_min;
+    bool inst_anim, inst_anim_only_rigid;
+    uint32_t inst_anim_min;
     /* An object is trusted only if its vtable lies in [image_lo, image_hi) and
      * has these methods in slots 0x60, 0x68 and 0x78. */
     uintptr_t image_lo, image_hi, sphere_fn, bounds_fn, queue_fn;
@@ -79,8 +86,9 @@ typedef struct {
         lod_culled, capped, unknown, cam_rejected, overflow, runs_in, runs_out,
         anomalies, b2_frames, b2_calls, b2_draws, b2_runs, b2_recs, fallback_recs,
         b3_groups, b3_ships, b3_max_group,
+        b3_anim_groups, b3_anim_ships,      /* also in b3_groups and b3_ships */
         /* records left out of instancing, summed over frames */
-        b3_skip_small, b3_skip_anim, b3_skip_custom, b3_skip_other,
+        b3_skip_small, b3_skip_anim, b3_skip_flags, b3_skip_custom, b3_skip_other,
         /* skip_custom records differing from their siblings in c4..c13 */
         b3_diff[10];
 } bs_mesh_stats;

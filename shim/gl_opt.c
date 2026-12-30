@@ -130,7 +130,14 @@ static void first_sight(_Atomic uint64_t *slot, const char *which, const bs_vb *
 }
 
 /* The original uploads all chunks contiguously from offset 0 and the draws
- * start at vertex 0, so the old contents are never needed. */
+ * start at vertex 0, so the old contents are never needed.
+ *
+ * No single-buffer particle ring: offline on M1 Pro (GL 2.1 Metal - 91.7),
+ * glBufferSubData at fresh offsets still commits twice per batch (~8 ms per 120
+ * batches against ~0.22 ms for one glBufferData each), and
+ * GL_ARB_map_buffer_range is absent. APPLE_flush_buffer_range unsynchronized
+ * maps are faster (1.0 against 1.8 ms at 1355 batches) but need the draw to
+ * read at an offset, which this upload hook cannot do. */
 void bs_gl_vbup(void *dev, bs_vb *vb, const void **datas, const int32_t *counts, int n) {
     int chunks = n;             /* what the original still has to upload */
     if (vb && vb->name && counts && n > 0 && vb->stride > 0 && vb->capacity > 0) {
@@ -714,6 +721,12 @@ void bs_gl_setup(const bs_image_info *img, bs_gl_log_fn log) {
                              EMIT_DRAW_LEN, EMIT_DRAW_HASH, (void *)emit_draw,
                              (void **)&emit_draw_orig);
     }
+    /* UpdateIcons +0x1dc2940 is not throttled: besides moving icons it releases
+     * those whose object died and first initialises the ones its caller just
+     * added, so returning early draws stale or uninitialised icons. */
+    if (env_count("BS_ICON_HZ", 1000))
+        say("gl_opt icon_throttle@0x1dc2940 not installed: skipping UpdateIcons would "
+            "keep dead icons and draw new ones unpositioned");
     if (S.cursor)
         say("gl_opt cursor_dedup armed: installs at the first present (NSCursor %s)",
             cursor_method() ? "found" : "not loaded yet");
