@@ -38,7 +38,11 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                                  [--range-prefilter-shadow]
                                  [--blood-hyperlane|--blood-hyperlane-shadow]
                                  [--hyperlane-probe] [--prefetch-handles]
-                                 [--no-mesh-inst-anim]
+                                 [--no-mesh-inst-anim] [--mtl-profile]
+                                 [--tex-rotate|--no-tex-rotate]
+                                 [--glyph-pbo|--no-glyph-pbo]
+                                 [--no-backbuffer-msaa|--keep-backbuffer-msaa]
+                                 [--skin-blend|--no-skin-blend]
                                  [-- game args...]
   --vanilla   no injection at all
   --probe     hook and count, every call passes through (default)
@@ -76,6 +80,7 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                    --chunk-opt --target-memo --country-pair-memo --damage-memo
                    --deadline-cut --mesh-instance and BS_GL_ORPHAN_ALL=1
                    and BS_EMITTER_GUARD=1 (drop dead emitters before drawing)
+                   --tex-rotate --glyph-pbo --no-backbuffer-msaa --skin-blend
                    A BS_* variable set to 0 still wins, e.g. BS_GL_ORPHAN=0
   --play60-max     3,200-ship mega-battle preset, 100% ship hulls visible:
               --play60 --mesh-lod --mesh-lod-max-r 1.35 --mesh-batch
@@ -153,6 +158,15 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                    (BS_PREFETCH_HANDLES=1; needs --prefetch)
   --no-mesh-inst-anim  leave animated ships out of instancing
                    (BS_MESH_INST_ANIM=0)
+  --mtl-profile    log Metal commits, render passes and GPU time (BS_MTL_PROFILE=1)
+  --tex-rotate     rotate the light textures (BS_TEX_ROTATE=1; on in --play60*)
+  --glyph-pbo      upload glyphs through a buffer (BS_GLYPH_PBO=1; on in --play60*)
+  --no-backbuffer-msaa  no MSAA on the window back buffer, which only gets the
+              composite and the GUI (BS_BACKBUFFER_MSAA=0; on in --play60*)
+  --skin-blend     instanced skinned ships blend one bone matrix
+              (BS_SKIN_BLEND=1; on by default with instancing and in --play60*)
+  --no-tex-rotate / --no-glyph-pbo / --keep-backbuffer-msaa / --no-skin-blend
+                   leave that patch out, also from --play60
   --threads N      pass threads=N to the game (job worker count, 1-64)
   (none of the patches work with --vanilla)
 Rendered FPS is logged as fps(periodic)/fps(exit) in every injected mode.
@@ -186,6 +200,10 @@ range="${BS_RANGE_PREFILTER:-0}" rshadow="${BS_RANGE_PREFILTER_SHADOW:-0}"
 hyper="${BS_BLOOD_HYPERLANE:-0}" hshadow="${BS_BLOOD_HYPERLANE_SHADOW:-0}"
 hprobe="${BS_HYPERLANE_PROBE:-0}" phandles="${BS_PREFETCH_HANDLES:-0}" instanim="${BS_MESH_INST_ANIM:-}"
 no_range=0
+# Phase 9. Empty leaves the shim's own default; o_ holds the explicit flags.
+mtlprof="${BS_MTL_PROFILE:-}" texrot="${BS_TEX_ROTATE:-}" glyph="${BS_GLYPH_PBO:-}"
+bbmsaa="${BS_BACKBUFFER_MSAA:-}" skinblend="${BS_SKIN_BLEND:-}"
+o_texrot="" o_glyph="" o_bbmsaa="" o_skinblend=""
 threads="" no_orphan=0 keep_copy=0 no_cursor=0 no_msort=0 no_single=0 keep_sleep=0
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -252,6 +270,15 @@ while [ $# -gt 0 ]; do
         --hyperlane-probe) hprobe=1 ;;
         --prefetch-handles) phandles=1 ;;
         --no-mesh-inst-anim) instanim=0 ;;
+        --mtl-profile) mtlprof=1 ;;
+        --tex-rotate) o_texrot=1 ;;
+        --no-tex-rotate) o_texrot=0 ;;
+        --glyph-pbo) o_glyph=1 ;;
+        --no-glyph-pbo) o_glyph=0 ;;
+        --no-backbuffer-msaa) o_bbmsaa=0 ;;
+        --keep-backbuffer-msaa) o_bbmsaa=1 ;;
+        --skin-blend) o_skinblend=1 ;;
+        --no-skin-blend) o_skinblend=0 ;;
         --play60|--play60-max)
                   if [ "$1" = --play60-max ]; then
                       mlod="${BS_MESH_LOD:-1}" mbatch="${BS_MESH_BATCH:-1}"
@@ -272,7 +299,9 @@ while [ $# -gt 0 ]; do
                   chunk="${BS_CHUNK_OPT:-1}" pmemo="${BS_COUNTRY_PAIR_MEMO:-1}"
                   dmemo="${BS_DAMAGE_MEMO:-1}" deadline="${BS_DEADLINE_CUT:-1}"
                   tmemo="${BS_TARGET_MEMO:-1}" minst="${BS_MESH_INSTANCE:-1}"
-                  range="${BS_RANGE_PREFILTER:-1}" ;;
+                  range="${BS_RANGE_PREFILTER:-1}"
+                  texrot="${BS_TEX_ROTATE:-1}" glyph="${BS_GLYPH_PBO:-1}"
+                  bbmsaa="${BS_BACKBUFFER_MSAA:-0}" skinblend="${BS_SKIN_BLEND:-1}" ;;
         --chunk-opt) chunk=1 ;;
         --no-chunk-opt) no_chunk=1 ;;
         --ship-chunk) [ $# -ge 2 ] || { usage >&2; exit 2; }; schunk="$2"; shift ;;
@@ -305,6 +334,8 @@ done
 [ "$no_tmemo" = 0 ] || tmemo=0
 [ "$no_minst" = 0 ] || minst=0
 [ "$no_range" = 0 ] || range=0
+texrot="${o_texrot:-$texrot}" glyph="${o_glyph:-$glyph}"
+bbmsaa="${o_bbmsaa:-$bbmsaa}" skinblend="${o_skinblend:-$skinblend}"
 pcap="${o_pcap:-$pcap}" tthin="${o_tthin:-$tthin}" share="${o_share:-$share}"
 [[ "$pcap" =~ ^[0-9]{1,6}$ ]] || { echo "--particle-cap must be a count (0 = off)" >&2; exit 2; }
 [[ "$tthin" =~ ^[0-9]{1,4}$ ]] || { echo "--trail-thin must be 0-1000" >&2; exit 2; }
@@ -361,7 +392,7 @@ args=(-gdpr-compliant "$@")
 
 if [ "$mode" = vanilla ]; then
     [ -z "$auto" ] || { echo "--auto-cmd/BS_AUTO_CMD needs the shim; use --probe" >&2; exit 2; }
-    case "$worker$math$prefetch$opinion$novsync$coalesce$orphan$ring$nocopy$cursor$lod$orphan_all$single$glmt$msort$mlod$census$nosleep$chunk$tmemo$tshadow$pmemo$dmemo$dshadow$deadline$mbatch$minst$eguard$halffx${pcap#0}${tthin#0}${share#0}${target#0}$vblank${battle#0}$range$rshadow$hyper$hshadow$hprobe$phandles" in
+    case "$worker$math$prefetch$opinion$novsync$coalesce$orphan$ring$nocopy$cursor$lod$orphan_all$single$glmt$msort$mlod$census$nosleep$chunk$tmemo$tshadow$pmemo$dmemo$dshadow$deadline$mbatch$minst$eguard$halffx${pcap#0}${tthin#0}${share#0}${target#0}$vblank${battle#0}$range$rshadow$hyper$hshadow$hprobe$phandles${mtlprof#0}${texrot#0}${glyph#0}${skinblend#0}$([ "$bbmsaa" != 0 ] || echo 1)" in
         *[1-9]*) echo "performance patches need the shim; use --probe or --turbo" >&2; exit 2 ;;
     esac
     unset DYLD_INSERT_LIBRARIES
@@ -399,6 +430,11 @@ export BS_BLOOD_HYPERLANE="$hyper" BS_BLOOD_HYPERLANE_SHADOW="$hshadow" BS_HYPER
 [ -z "$typeema" ] || export BS_TICK_TYPE_EMA="$typeema"
 [ -z "$wake" ] || export BS_WAKE_ONE_OPT="$wake"
 [ -z "$instanim" ] || export BS_MESH_INST_ANIM="$instanim"
+[ -z "$mtlprof" ] || export BS_MTL_PROFILE="$mtlprof"
+[ -z "$texrot" ] || export BS_TEX_ROTATE="$texrot"
+[ -z "$glyph" ] || export BS_GLYPH_PBO="$glyph"
+[ -z "$bbmsaa" ] || export BS_BACKBUFFER_MSAA="$bbmsaa"
+[ -z "$skinblend" ] || export BS_SKIN_BLEND="$skinblend"
 if [ "$check" = 1 ]; then export BS_DRY_RUN=1; else unset BS_DRY_RUN; fi
 unset BS_SKIP_UUID_CHECK
 

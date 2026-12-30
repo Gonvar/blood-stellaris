@@ -110,6 +110,69 @@ static bool append(char *out, size_t cap, size_t *at, const char *text, size_t l
     return true;
 }
 
+/* W2A: the skinning block of the game's skinned ship shaders, byte for byte.
+ * Everything from the accumulators' initialisation to the end of the loop, so
+ * nothing in between can be adding to them when the loop is replaced. */
+#define SKIN_HEAD \
+    "float4 vSkinnedPosition = float4( 0, 0, 0, 0 );\n" \
+    "\t\t\tfloat3 vSkinnedNormal = float3( 0, 0, 0 );\n" \
+    "\t\t\tfloat3 vSkinnedTangent = float3( 0, 0, 0 );\n" \
+    "\t\t\tfloat3 vSkinnedBitangent = float3( 0, 0, 0 );\n" \
+    "\n" \
+    "\t\t\tfloat4 vWeight = float4( v.vBoneWeight.xyz, 1.0f - v.vBoneWeight.x - " \
+    "v.vBoneWeight.y - v.vBoneWeight.z );\n" \
+    "\n\t\t\t"
+#define SKIN_LOOP \
+    "for( int i = 0; i < PDXMESH_MAX_INFLUENCE; ++i )\n" \
+    "\t\t    {\n" \
+    "\t\t\t\tint nIndex = int( v.vBoneIndex[i] );\n" \
+    "\t\t\t\tfloat4x4 mat = GetConstantBufferArrayEntry_matBones(nIndex);\n" \
+    "\t\t\t\tvSkinnedPosition += mul( mat, vPosition ) * vWeight[i];\n" \
+    "\n" \
+    "\t\t\t\tfloat3 vNormal = mul( CastTo3x3(mat), v.vNormal );\n" \
+    "\t\t\t\tfloat3 vTangent = mul( CastTo3x3(mat), v.vTangent.xyz );\n" \
+    "\t\t\t\tfloat3 vBitangent = cross( vNormal, vTangent ) * v.vTangent.w;\n" \
+    "\n" \
+    "\t\t\t\tvSkinnedNormal += vNormal * vWeight[i];\n" \
+    "\t\t\t\tvSkinnedTangent += vTangent * vWeight[i];\n" \
+    "\t\t\t\tvSkinnedBitangent += vBitangent * vWeight[i];\n" \
+    "\t\t\t}"
+#define INFLUENCE_NAME "PDXMESH_MAX_INFLUENCE"
+#define INFLUENCE_4 "\nstatic const int " INFLUENCE_NAME " = 4;\n"
+#define BONE "GetConstantBufferArrayEntry_matBones(int(v.vBoneIndex."
+/* One blended matrix instead of four transforms. Position, normal and tangent
+ * are the same sums; the bitangent differs where blended bones rotate apart. */
+#define SKIN_BLENDED \
+    "mat4 M_ = " BONE "x)) * vWeight.x\n" \
+    "\t\t\t        + " BONE "y)) * vWeight.y\n" \
+    "\t\t\t        + " BONE "z)) * vWeight.z\n" \
+    "\t\t\t        + " BONE "w)) * vWeight.w;\n" \
+    "\t\t\tmat3 R_ = mat3(M_);\n" \
+    "\t\t\tvSkinnedPosition = M_ * vPosition;\n" \
+    "\t\t\tvSkinnedNormal = R_ * v.vNormal;\n" \
+    "\t\t\tvSkinnedTangent = R_ * v.vTangent.xyz;\n" \
+    "\t\t\tvSkinnedBitangent = cross(vSkinnedNormal, vSkinnedTangent) * v.vTangent.w;"
+
+/* Replace the loop in place. False, and src untouched, unless the block is
+ * there exactly once and the loop has exactly four influences. */
+static bool blend_skin(char *src, size_t cap) {
+    char *block = strstr(src, SKIN_HEAD SKIN_LOOP);
+    if (!block || strstr(block + 1, SKIN_HEAD SKIN_LOOP)) return false;
+    if (!strstr(src, INFLUENCE_4) || strstr(src, "#define " INFLUENCE_NAME)) return false;
+    char *loop = block + sizeof SKIN_HEAD - 1;
+    const char *rest = loop + sizeof SKIN_LOOP - 1;
+    const size_t tail = strlen(rest) + 1, with = sizeof SKIN_BLENDED - 1;
+    if ((size_t)(loop - src) + with + tail > cap) return false;
+    memmove(loop + with, rest, tail);
+    memcpy(loop, SKIN_BLENDED, with);
+    return true;
+}
+
+static bool skin_blend_on(void) {
+    const char *v = getenv("BS_SKIN_BLEND");
+    return !v || strcmp(v, "0");
+}
+
 bool bs_inst_rewrite(const char *vs, const char *fs, char *out, size_t cap,
                      bs_inst_layout *layout) {
     if (!vs || !fs || !cap) return false;
@@ -132,7 +195,9 @@ bool bs_inst_rewrite(const char *vs, const char *fs, char *out, size_t cap,
             return false;
         done = p + line_len(p);
     }
-    return append(out, cap, &at, done, strlen(done));
+    if (!append(out, cap, &at, done, strlen(done))) return false;
+    layout->skin_blended = skin_blend_on() && blend_skin(out, cap);
+    return true;
 }
 
 /* ---- GL ------------------------------------------------------------------- */
@@ -242,6 +307,7 @@ typedef struct {
     uniform *u;
     uint32_t n_u;
     bool skinned;                   /* reads the bone palette */
+    bool blended;                   /* the clone blends one bone matrix */
 } program;
 
 static struct {
@@ -490,6 +556,7 @@ static const char *build(program *p) {
     }
     if (!why) why = link_clone(p, out);
     if (!why && !map_uniforms(p)) why = "unsupported uniform";
+    p->blended = !why && layout.skin_blended;
     free(vs);
     free(fs);
     free(out);
@@ -527,6 +594,10 @@ static program *lookup(uint32_t prog) {
         say("mesh_instance program %u%s: instanced clone %u (%u uniforms, attribs "
             "%d,%d,%d,%d)", prog, p->skinned ? " (skinned)" : "", p->inst, p->n_u,
             p->attrib[0], p->attrib[1], p->attrib[2], p->attrib[3]);
+        /* Logged as it changes: the exit summary takes the last line. */
+        if (p->blended)
+            say("mesh_batch b3_skin_blend_progs=%llu (program %u blends one bone matrix)",
+                (unsigned long long)++S.st.skin_blend_progs, prog);
     }
     while (glGetError() != GL_NO_ERROR) {}
     return p;

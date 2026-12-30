@@ -14,6 +14,7 @@
 #include <time.h>
 
 #include "gl_opt.h"
+#include "mtl_prof.h"
 
 #define VBUP_OFFSET 0x29e98c4ull
 #define VBUP_LEN 0xfc
@@ -62,6 +63,7 @@ static struct {
     const uint8_t *base;
     bool orphan, orphan_all, ring, cursor, lod, single, mt, mt_done;
     bool vbup_live, lod_live;
+    bool prof, tex_rotate, tex_live, glyph_pbo, glyph_live, msaa_live, gui_live;
     unsigned requested, installed;
 } S;
 
@@ -552,6 +554,325 @@ static void emit_draw(void *ctx, void *camera, uint64_t queue) {
     emit_draw_orig(ctx, camera, queue);
 }
 
+/* ---- light texture rotation (W1) ------------------------------------------
+ * +0x29ea964 re-specifies the whole texture. The two light textures are still
+ * in use by the previous frame's GPU work, so the driver waits for it
+ * (docs/opus_gl_metal_deep_dive.md). Four names in turn remove the wait; the
+ * engine binds by tex->name at every use. */
+#define TEXUP_OFFSET 0x29ea964ull
+#define TEXUP_LEN 0x90
+#define TEXUP_HASH 0xb38689131879de84ull
+#define GL_TEXTURE_2D_ 0x0DE1u
+#define GL_TEXTURE_MAX_LEVEL_ 0x813Du
+#define TEX_NAMES 4
+#define TEX_SLOTS 8
+#define TEX_STALE 600                       /* light updates without a use */
+
+/* GLEW and GL entry points the patches call, from the process's OpenGL. */
+static struct {
+    void (*gen_textures)(int32_t, uint32_t *);
+    void (*delete_textures)(int32_t, const uint32_t *);
+    void (*bind_texture)(uint32_t, uint32_t);
+    void (*tex_parameteri)(uint32_t, uint32_t, int32_t);
+    void (*gen_buffers)(int32_t, uint32_t *);
+    void (*bind_buffer)(uint32_t, uint32_t);
+    void (*buffer_data)(uint32_t, intptr_t, const void *, uint32_t);
+    void (*get_integerv)(uint32_t, int32_t *);
+} GL;
+
+static bool gl_resolve(void) {
+    static bool ok;
+    if (ok) return true;
+#define SYM(field, name) *(void **)&GL.field = dlsym(RTLD_DEFAULT, name)
+    SYM(gen_textures, "glGenTextures");
+    SYM(delete_textures, "glDeleteTextures");
+    SYM(bind_texture, "glBindTexture");
+    SYM(tex_parameteri, "glTexParameteri");
+    SYM(gen_buffers, "glGenBuffers");
+    SYM(bind_buffer, "glBindBuffer");
+    SYM(buffer_data, "glBufferData");
+    SYM(get_integerv, "glGetIntegerv");
+#undef SYM
+    ok = GL.gen_textures && GL.delete_textures && GL.bind_texture && GL.tex_parameteri &&
+         GL.gen_buffers && GL.bind_buffer && GL.buffer_data && GL.get_integerv;
+    return ok;
+}
+
+typedef struct {
+    const bs_tex_head *tex;
+    uint32_t name[TEX_NAMES], cur, last;    /* last: the name we put in tex */
+    uint64_t used;
+} tex_ring;
+
+static tex_ring g_tex[TEX_SLOTS];          /* main thread only */
+static _Atomic uint64_t tex_light, tex_other, tex_rotated, tex_recreated;
+bs_texup_fn bs_gl_texup_orig;
+
+/* `last` belongs to the engine: it is bound to the texture, or already deleted
+ * with it. The others are ours. */
+static void tex_ring_free(tex_ring *r) {
+    for (unsigned i = 0; i < TEX_NAMES; i++)
+        if (r->name[i] && r->name[i] != r->last && r->name[i] != r->tex->name)
+            GL.delete_textures(1, &r->name[i]);
+    *r = (tex_ring){ 0 };
+}
+
+static bool tex_ring_init(tex_ring *r, const bs_tex_head *t) {
+    *r = (tex_ring){ .tex = t, .last = t->name, .name = { t->name } };
+    GL.gen_textures(TEX_NAMES - 1, &r->name[1]);
+    for (unsigned i = 1; i < TEX_NAMES; i++) {
+        if (!r->name[i]) {
+            tex_ring_free(r);
+            return false;
+        }
+        GL.bind_texture(GL_TEXTURE_2D_, r->name[i]);
+        GL.tex_parameteri(GL_TEXTURE_2D_, GL_TEXTURE_MAX_LEVEL_, 0);
+    }
+    GL.bind_texture(GL_TEXTURE_2D_, 0);     /* as the original leaves it */
+    return true;
+}
+
+static tex_ring *tex_ring_for(const bs_tex_head *t, uint64_t now) {
+    tex_ring *victim = &g_tex[0];
+    for (unsigned i = 0; i < TEX_SLOTS; i++) {
+        tex_ring *r = &g_tex[i];
+        if (r->tex == t) {
+            r->used = now;
+            for (unsigned k = 0; k < TEX_NAMES; k++)
+                if (r->name[k] == t->name) return r;
+            ADD(tex_recreated);             /* the engine made a new texture */
+            tex_ring_free(r);
+            if (!tex_ring_init(r, t)) return NULL;
+            r->used = now;
+            return r;
+        }
+        if (victim->tex && (!r->tex || r->used < victim->used)) victim = r;
+    }
+    /* Full: only a ring whose texture stopped updating (re-created scenes) goes. */
+    if (victim->tex) {
+        if (now - victim->used < TEX_STALE) return NULL;
+        /* Its tex may be freed memory: do not read it. */
+        for (unsigned i = 0; i < TEX_NAMES; i++)
+            if (victim->name[i] != victim->last) GL.delete_textures(1, &victim->name[i]);
+    }
+    if (!tex_ring_init(victim, t)) return NULL;
+    victim->used = now;
+    return victim;
+}
+
+void bs_gl_tex_update(void *dev, const void *data, int w, int h, int bpp, bs_tex_head *t) {
+    const bool light = (w == 64 && h == 64 && bpp == 4) || (w == 128 && h == 1 && bpp == 16);
+    const bool main = pthread_main_np();
+    if (light) ADD(tex_light);
+    else ADD(tex_other);
+    if (S.tex_rotate && main && light && t && t->name && gl_resolve()) {
+        tex_ring *r = tex_ring_for(t, LOAD(tex_light));
+        if (r) {
+            r->cur = (r->cur + 1) % TEX_NAMES;
+            t->name = r->last = r->name[r->cur];
+            t->sampler_id = 0;              /* the engine re-applies filter and wrap */
+            ADD(tex_rotated);
+        }
+    }
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    bs_gl_texup_orig(dev, data, w, h, bpp, t);
+    if (main) bs_prof_tex(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0);
+}
+
+void bs_gl_tex_config(bool rotate) {
+    memset(g_tex, 0, sizeof g_tex);
+    S.tex_rotate = rotate;
+}
+
+void bs_gl_tex_get_stats(bs_tex_stats *o) {
+    *o = (bs_tex_stats){ LOAD(tex_light), LOAD(tex_other), LOAD(tex_rotated),
+                         LOAD(tex_recreated) };
+}
+
+/* ---- glyph atlas upload through a PBO (W3) --------------------------------
+ * +0x29eaa34(dev, data, x0, x1, y1, y0, _, tex) is glTexSubImage2D of
+ * (x0, y0, x1-x0, y1-y0) with unpack alignment 1; bytes per pixel at tex+0x34. */
+#define GLYPH_OFFSET 0x29eaa34ull
+#define GLYPH_LEN 0xa0
+#define GLYPH_HASH 0xe4a730e62dde12eaull
+#define TEX_BPP 0x34
+#define GL_PIXEL_UNPACK_BUFFER_ 0x88ECu
+
+static _Atomic uint64_t glyph_calls, glyph_used, glyph_fallbacks, glyph_bytes, glyph_ns;
+static uint32_t glyph_buffer;
+bs_glyph_fn bs_gl_glyph_orig;
+
+static intptr_t glyph_size(const void *data, int x0, int x1, int y1, int y0, const void *tex) {
+    if (!data || !tex) return 0;
+    const int64_t w = (int64_t)x1 - x0, h = (int64_t)y1 - y0;
+    uint32_t bpp;
+    memcpy(&bpp, (const uint8_t *)tex + TEX_BPP, sizeof bpp);
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || !bpp || bpp > 16) return 0;
+    return (intptr_t)(w * h * bpp);
+}
+
+/* The size above assumes tightly packed rows, which is what the engine passes. */
+static bool unpack_is_default(void) {
+    int32_t row = 0, rows = 0, pixels = 0;
+    GL.get_integerv(0x0CF2, &row);          /* GL_UNPACK_ROW_LENGTH */
+    GL.get_integerv(0x0CF3, &rows);         /* GL_UNPACK_SKIP_ROWS */
+    GL.get_integerv(0x0CF4, &pixels);       /* GL_UNPACK_SKIP_PIXELS */
+    return !row && !rows && !pixels;
+}
+
+void bs_gl_glyph_update(void *dev, const void *data, int x0, int x1, int y1, int y0,
+                        int unused, void *tex) {
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    ADD(glyph_calls);
+    bool bound = false;
+    if (S.glyph_pbo) {
+        const intptr_t bytes = glyph_size(data, x0, x1, y1, y0, tex);
+        if (bytes && pthread_main_np() && gl_resolve() && unpack_is_default()) {
+            if (!glyph_buffer) GL.gen_buffers(1, &glyph_buffer);
+            if (glyph_buffer) {
+                GL.bind_buffer(GL_PIXEL_UNPACK_BUFFER_, glyph_buffer);
+                GL.buffer_data(GL_PIXEL_UNPACK_BUFFER_, bytes, data, GL_STREAM_DRAW);
+                bound = true;
+                ADD(glyph_used);
+                atomic_fetch_add_explicit(&glyph_bytes, (uint64_t)bytes, memory_order_relaxed);
+            }
+        }
+        if (!bound) ADD(glyph_fallbacks);
+    }
+    bs_gl_glyph_orig(dev, bound ? NULL : data, x0, x1, y1, y0, unused, tex);
+    if (bound) GL.bind_buffer(GL_PIXEL_UNPACK_BUFFER_, 0);
+    atomic_fetch_add_explicit(&glyph_ns, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0,
+                              memory_order_relaxed);
+}
+
+void bs_gl_glyph_config(bool pbo) { S.glyph_pbo = pbo; }
+
+void bs_gl_glyph_get_stats(bs_glyph_stats *o) {
+    *o = (bs_glyph_stats){ LOAD(glyph_calls), LOAD(glyph_used), LOAD(glyph_fallbacks),
+                           LOAD(glyph_bytes) };
+}
+
+/* ---- window back buffer without MSAA (W4) ---------------------------------
+ * +0x24834ec sets the SDL GL attributes; its two calls for attributes 13 and 14
+ * (MULTISAMPLEBUFFERS, MULTISAMPLESAMPLES) get 0. The 3D scene has its own
+ * multisampled target. */
+#define ATTR_FN_OFFSET 0x24834ecull
+#define ATTR_FN_LEN 0x2b0
+#define ATTR_FN_HASH 0x173df0088a356887ull
+#define ATTR_SITE_BUFFERS 0x2483608ull
+#define ATTR_SITE_SAMPLES 0x2483614ull
+
+static _Atomic uint64_t msaa_calls, msaa_zeroed;
+bs_sdl_attr_fn bs_gl_sdl_attr_orig;
+
+int bs_gl_sdl_attr(int attr, int value) {
+    ADD(msaa_calls);
+    if ((attr == 13 || attr == 14) && value) {
+        value = 0;
+        ADD(msaa_zeroed);
+    }
+    return bs_gl_sdl_attr_orig(attr, value);
+}
+
+/* ---- GUI draw counter (W5 diagnostic, BS_MTL_PROFILE only) ----------------
+ * The engine draws through its device table: [+0x35d2a68] arrays and
+ * [+0x35d2a70] elements. Counted while the GUI renderer +0x287d430 (called at
+ * +0x2531b04) runs, and separately under +0x287d1bc (called at +0x287d560). */
+#define GUI_PASS_SITE 0x2531b04ull
+#define GUI_PASS_CALLER 0x2531aecull
+#define GUI_PASS_CALLER_LEN 0x84
+#define GUI_PASS_CALLER_HASH 0x9dc0467943d141a7ull
+#define GUI_PASS_OFFSET 0x287d430ull
+#define GUI_PASS_LEN 0x178
+#define GUI_PASS_HASH 0x7959fdb4f96e2509ull
+#define GUI_LIST_SITE 0x287d560ull
+#define GUI_LIST_OFFSET 0x287d1bcull
+#define GUI_LIST_LEN 0x274
+#define GUI_LIST_HASH 0xd562f35923020233ull
+#define DRAW_ARRAYS_SLOT 0x35d2a68ull
+#define DRAW_ARRAYS_OFFSET 0x29e7938ull
+#define DRAW_ELEMENTS_SLOT 0x35d2a70ull
+#define DRAW_ELEMENTS_OFFSET 0x29e806cull
+
+/* Eight registers pass through untouched and the call is a tail call. */
+typedef uint64_t (*draw_fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                            uint64_t, uint64_t);
+static draw_fn draw_orig[2];
+static unsigned gui_in_pass, gui_in_list;
+static uint64_t gui_draws, gui_pass_draws;
+
+#define DRAW_COUNTER(name, i)                                                        \
+    static uint64_t name(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, \
+                         uint64_t f, uint64_t g, uint64_t h) {                       \
+        gui_pass_draws += gui_in_pass;                                               \
+        gui_draws += gui_in_list;                                                    \
+        return draw_orig[i](a, b, c, d, e, f, g, h);                                 \
+    }
+DRAW_COUNTER(count_arrays, 0)
+DRAW_COUNTER(count_elements, 1)
+
+static void (*gui_pass_orig)(void *);
+static void (*gui_list_orig)(void *, void *);
+
+static void gui_pass(void *gui) {
+    gui_in_pass = pthread_main_np() != 0;
+    gui_pass_orig(gui);
+    gui_in_pass = 0;
+}
+
+static void gui_list(void *gui, void *list) {
+    gui_in_list = pthread_main_np() != 0;
+    gui_list_orig(gui, list);
+    gui_in_list = 0;
+}
+
+/* ---- frame statistics ----------------------------------------------------- */
+
+bool bs_gl_times_present(void) { return S.prof || S.tex_live; }
+
+void bs_gl_present_sample(uint64_t present_ns, bool tick) {
+    bs_prof_frame(clock_gettime_nsec_np(CLOCK_UPTIME_RAW), present_ns, tick, gui_draws,
+                  gui_pass_draws);
+}
+
+void bs_gl_reset_stats(void) { bs_prof_reset(); }
+
+static void log_phase9(const char *why) {
+    bs_prof_summary p;
+    bs_prof_summarize(&p);
+    if (S.tex_live) {
+        bs_tex_stats t;
+        bs_gl_tex_get_stats(&t);
+        say("tex_rotate(%s) mode=%s light_calls=%llu other_calls=%llu rotated=%llu "
+            "recreations=%llu notick_p50_ms=%.3f tick_p50_ms=%.3f total_ms=%.1f", why,
+            S.tex_rotate ? "rotate" : "time_only", (unsigned long long)t.light_calls,
+            (unsigned long long)t.other_calls, (unsigned long long)t.rotated,
+            (unsigned long long)t.recreations, p.tex_notick_p50_ms, p.tex_tick_p50_ms,
+            p.tex_total_ms);
+    }
+    if (S.glyph_live)
+        say("glyph_pbo(%s) calls=%llu pbo_used=%llu fallbacks=%llu bytes=%llu total_ms=%.3f",
+            why, (unsigned long long)LOAD(glyph_calls), (unsigned long long)LOAD(glyph_used),
+            (unsigned long long)LOAD(glyph_fallbacks), (unsigned long long)LOAD(glyph_bytes),
+            (double)LOAD(glyph_ns) / 1e6);
+    if (S.msaa_live)
+        say("backbuffer_msaa(%s) calls=%llu zeroed=%llu", why,
+            (unsigned long long)LOAD(msaa_calls), (unsigned long long)LOAD(msaa_zeroed));
+    if (S.prof) {
+        const double n = p.frames ? (double)p.frames : 1;
+        say("mtl_prof(%s) frames=%llu gpu_busy_ms=%.2f gpu_util=%.1f%% commits_pf=%.1f "
+            "passes_pf=%.1f present_p50_ms=%.2f present_p95_ms=%.2f tex_notick_p50_ms=%.3f "
+            "tex_tick_p50_ms=%.3f tex_total_ms=%.1f gui_draws_pf=%.1f gui_pass_draws_pf=%.1f "
+            "present_avg_ms=%.2f tex_notick_avg_ms=%.3f tex_calls=%llu", why,
+            (unsigned long long)p.frames, p.gpu_busy_ms / n,
+            p.wall_ms > 0 ? 100 * p.gpu_busy_ms / p.wall_ms : 0, (double)p.commits / n,
+            (double)p.passes / n, p.present_p50_ms, p.present_p95_ms, p.tex_notick_p50_ms,
+            p.tex_tick_p50_ms, p.tex_total_ms, (double)p.gui_draws / n,
+            (double)p.gui_pass_draws / n, p.present_avg_ms, p.tex_notick_avg_ms,
+            (unsigned long long)p.tex_calls);
+    }
+}
+
 /* ---- per frame ------------------------------------------------------------ */
 
 void bs_gl_frame(const bs_fps *fps, uint64_t now, bool paused) {
@@ -703,6 +1024,104 @@ static void install_fx(const bs_image_info *img) {
     say("gl_opt half_rate_fx@0x%llx verified and installed", UPDATE_SITE);
 }
 
+/* Hook one BL, after checking that it still calls `target`. */
+static bool call_patch(const bs_image_info *img, bs_hook *h, const char *name,
+                       uint64_t site, uint64_t target, void *replacement, void **orig) {
+    const bs_hook_status rc = bs_hook_install_call(
+        h, (void *)((uintptr_t)img->base + site), replacement, orig);
+    if (rc == BS_HOOK_OK && *orig != (const void *)(img->base + target)) {
+        bs_hook_remove(h);
+        say("gl_opt %s@0x%llx refused: unexpected callee", name, (unsigned long long)site);
+        return false;
+    }
+    if (rc != BS_HOOK_OK) {
+        say("gl_opt %s@0x%llx NOT installed: %s", name, (unsigned long long)site,
+            bs_hook_strerror(rc));
+        return false;
+    }
+    S.installed++;
+    say("gl_opt %s@0x%llx verified and installed", name, (unsigned long long)site);
+    return true;
+}
+
+/* Runs from the shim's constructor: before the window is created. */
+static void install_backbuffer(const bs_image_info *img) {
+    static bs_hook buffers, samples;
+    /* BL +0x261a5c4 */
+    static const uint8_t BL_BUFFERS[4] = { 0xef, 0x5b, 0x06, 0x94 };
+    static const uint8_t BL_SAMPLES[4] = { 0xec, 0x5b, 0x06, 0x94 };
+    S.requested += 2;
+    if (!text_matches(img, ATTR_FN_OFFSET, ATTR_FN_LEN, ATTR_FN_HASH) ||
+        memcmp(img->base + ATTR_SITE_BUFFERS, BL_BUFFERS, 4) ||
+        memcmp(img->base + ATTR_SITE_SAMPLES, BL_SAMPLES, 4)) {
+        say("gl_opt backbuffer_msaa@0x%llx refused: game bytes differ from the verified build",
+            ATTR_FN_OFFSET);
+        return;
+    }
+    const uint64_t attr = 0x261a5c4ull;
+    const bool a = call_patch(img, &buffers, "backbuffer_msaa_buffers", ATTR_SITE_BUFFERS,
+                              attr, (void *)bs_gl_sdl_attr, (void **)&bs_gl_sdl_attr_orig);
+    const bool b = a && call_patch(img, &samples, "backbuffer_msaa_samples", ATTR_SITE_SAMPLES,
+                                   attr, (void *)bs_gl_sdl_attr,
+                                   (void **)&bs_gl_sdl_attr_orig);
+    S.msaa_live = a && b;
+}
+
+/* The two table entries are data: verify what they point to. */
+static void install_gui_counter(const bs_image_info *img) {
+    static bs_hook pass, list;
+    S.requested += 3;
+    uint64_t arrays, elements;
+    memcpy(&arrays, img->base + DRAW_ARRAYS_SLOT, sizeof arrays);
+    memcpy(&elements, img->base + DRAW_ELEMENTS_SLOT, sizeof elements);
+    if (!text_matches(img, GUI_PASS_CALLER, GUI_PASS_CALLER_LEN, GUI_PASS_CALLER_HASH) ||
+        !text_matches(img, GUI_PASS_OFFSET, GUI_PASS_LEN, GUI_PASS_HASH) ||
+        !text_matches(img, GUI_LIST_OFFSET, GUI_LIST_LEN, GUI_LIST_HASH) ||
+        arrays != (uintptr_t)img->base + DRAW_ARRAYS_OFFSET ||
+        elements != (uintptr_t)img->base + DRAW_ELEMENTS_OFFSET) {
+        say("gl_opt gui_counter@0x%llx refused: game bytes differ from the verified build",
+            GUI_LIST_OFFSET);
+        return;
+    }
+    if (!call_patch(img, &list, "gui_counter_list", GUI_LIST_SITE, GUI_LIST_OFFSET,
+                    (void *)gui_list, (void **)&gui_list_orig) ||
+        !call_patch(img, &pass, "gui_counter_pass", GUI_PASS_SITE, GUI_PASS_OFFSET,
+                    (void *)gui_pass, (void **)&gui_pass_orig))
+        return;
+    draw_orig[0] = (draw_fn)(uintptr_t)arrays;
+    draw_orig[1] = (draw_fn)(uintptr_t)elements;
+    const draw_fn counters[2] = { count_arrays, count_elements };
+    memcpy((uint8_t *)img->base + DRAW_ARRAYS_SLOT, &counters[0], sizeof counters[0]);
+    memcpy((uint8_t *)img->base + DRAW_ELEMENTS_SLOT, &counters[1], sizeof counters[1]);
+    S.installed++;
+    S.gui_live = true;
+    say("gl_opt gui_counter draw table +0x%llx/+0x%llx wrapped", DRAW_ARRAYS_SLOT,
+        DRAW_ELEMENTS_SLOT);
+}
+
+static void install_phase9(const bs_image_info *img) {
+    static bs_hook texup, glyph;
+    S.prof = on("BS_MTL_PROFILE");
+    S.tex_rotate = on("BS_TEX_ROTATE");
+    S.glyph_pbo = on("BS_GLYPH_PBO");
+    const char *msaa = getenv("BS_BACKBUFFER_MSAA");
+    if (msaa && strcmp(msaa, "0") == 0) install_backbuffer(img);
+    if (S.prof) {
+        const char *why = "";
+        if (bs_prof_gpu_install(&why)) say("mtl_prof: Metal command buffers hooked");
+        else say("mtl_prof: no GPU times (%s)", why);
+    }
+    /* Also without rotation when profiling, to time the stock upload. */
+    if (S.tex_rotate || S.prof)
+        S.tex_live = entry_patch(img, &texup, "tex_update", TEXUP_OFFSET, TEXUP_LEN, TEXUP_HASH,
+                                 (void *)bs_gl_tex_update, (void **)&bs_gl_texup_orig);
+    if (S.glyph_pbo || S.prof)
+        S.glyph_live = entry_patch(img, &glyph, "glyph_update", GLYPH_OFFSET, GLYPH_LEN,
+                                   GLYPH_HASH, (void *)bs_gl_glyph_update,
+                                   (void **)&bs_gl_glyph_orig);
+    if (S.prof) install_gui_counter(img);
+}
+
 void bs_gl_setup(const bs_image_info *img, bs_gl_log_fn log) {
     S.log = log;
     bs_gl_vbup_config(img->base, on("BS_GL_ORPHAN"), on("BS_GL_ORPHAN_ALL"),
@@ -714,6 +1133,7 @@ void bs_gl_setup(const bs_image_info *img, bs_gl_log_fn log) {
     if (S.orphan || S.ring) install_vbup(img);
     if (S.lod) install_lod(img);
     install_fx(img);
+    install_phase9(img);
     if (on("BS_EMITTER_GUARD")) {
         static bs_hook guard;
         E.base = img->base;
@@ -740,11 +1160,13 @@ void bs_gl_counts(unsigned *requested, unsigned *installed) {
 }
 
 bool bs_gl_wants_present(void) {
-    return S.cursor || S.lod_live || S.mt || FX.cap || FX.trail_k || FX.half_live;
+    return S.cursor || S.lod_live || S.mt || FX.cap || FX.trail_k || FX.half_live ||
+           bs_gl_times_present();
 }
 bool bs_gl_wants_render(void) { return S.lod_live; }
 
 void bs_gl_log_stats(const char *why) {
+    log_phase9(why);
     if (S.vbup_live) {
         bs_gl_stats s;
         bs_gl_get_stats(&s);

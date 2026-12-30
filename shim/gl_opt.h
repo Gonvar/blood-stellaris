@@ -20,6 +20,11 @@
  *                     frame with the accumulated time step
  *   BS_EMITTER_GUARD  1 = before each particle draw, drop queued emitters that
  *                     are no longer live emitter objects (crash guard)
+ *   BS_MTL_PROFILE    1 = Metal GPU profiler and GUI draw counter (mtl_prof.h)
+ *   BS_TEX_ROTATE     1 = upload the two light textures into four names in turn
+ *                     (+0x29ea964); with the profiler alone the hook only times
+ *   BS_GLYPH_PBO      1 = upload new glyphs through a PBO (+0x29eaa34)
+ *   BS_BACKBUFFER_MSAA 0 = no MSAA on the window back buffer (default: stock)
  *   BS_ICON_HZ        not supported: any value only logs why (see gl_opt.c)
  */
 #ifndef BS_GL_OPT_H
@@ -95,6 +100,36 @@ void bs_fx_get_stats(bs_fx_stats *out);
 /* Drop entries of draw queue `queue` whose vtable is not the emitter's or whose
  * instance pointer is implausible. Returns how many; `base` is the image. */
 uint32_t bs_emitter_sanitize(const uint8_t *base, uint32_t queue);
+
+/* ---- light texture rotation, glyph PBO, back buffer, frame stats --------- */
+
+typedef struct { uint32_t sampler_id, name; } bs_tex_head;    /* engine texture */
+typedef void (*bs_texup_fn)(void *dev, const void *data, int w, int h, int bpp,
+                            bs_tex_head *tex);
+extern bs_texup_fn bs_gl_texup_orig;
+void bs_gl_tex_update(void *dev, const void *data, int w, int h, int bpp, bs_tex_head *tex);
+void bs_gl_tex_config(bool rotate);                         /* forgets all rings */
+typedef struct { uint64_t light_calls, other_calls, rotated, recreations; } bs_tex_stats;
+void bs_gl_tex_get_stats(bs_tex_stats *out);
+
+/* Uploads (x0, y0)-(x1, y1); the engine passes x0, x1, y1, y0 in that order. */
+typedef void (*bs_glyph_fn)(void *dev, const void *data, int x0, int x1, int y1, int y0,
+                            int unused, void *tex);
+extern bs_glyph_fn bs_gl_glyph_orig;
+void bs_gl_glyph_update(void *dev, const void *data, int x0, int x1, int y1, int y0,
+                        int unused, void *tex);
+void bs_gl_glyph_config(bool pbo);
+typedef struct { uint64_t calls, pbo_used, fallbacks, bytes; } bs_glyph_stats;
+void bs_gl_glyph_get_stats(bs_glyph_stats *out);
+
+typedef int (*bs_sdl_attr_fn)(int attr, int value);         /* SDL_GL_SetAttribute */
+extern bs_sdl_attr_fn bs_gl_sdl_attr_orig;
+int bs_gl_sdl_attr(int attr, int value);
+
+/* The present hook times the swap for the frame statistics when this is true. */
+bool bs_gl_times_present(void);
+void bs_gl_present_sample(uint64_t present_ns, bool tick);
+void bs_gl_reset_stats(void);
 
 void bs_lod_start(uint8_t *trails, uint8_t *particles);
 /* One decision per second of p90 frame time; returns the level 0..2. */

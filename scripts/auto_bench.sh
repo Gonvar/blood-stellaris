@@ -37,12 +37,18 @@ usage: auto_bench.sh [--save TITLE] [--mode probe|active|turbo] [--hz N]
                      [--range-prefilter-shadow]
                      [--blood-hyperlane|--blood-hyperlane-shadow]
                      [--hyperlane-probe] [--prefetch-handles]
-                     [--no-mesh-inst-anim]
+                     [--no-mesh-inst-anim] [--mtl-profile]
+                     [--tex-rotate|--no-tex-rotate] [--glyph-pbo|--no-glyph-pbo]
+                     [--no-backbuffer-msaa|--keep-backbuffer-msaa]
+                     [--skin-blend|--no-skin-blend]
   --play60         100% lossless 60 FPS Fastest-speed play (mesh instancing on;
                    lossless visuals, sim not bit-identical: opinion cache)
   --play60-max     3,200-ship mega-battle preset, 100% ship hulls visible
                    (fewer effects and turrets)
   --no-mesh-instance  turn instancing off, also in the presets
+  --mtl-profile    Metal profiler; --tex-rotate, --glyph-pbo, --skin-blend and
+                   --no-backbuffer-msaa are on in the presets (--no-tex-rotate,
+                   --no-glyph-pbo, --no-skin-blend, --keep-backbuffer-msaa: A/B)
   --save PATH      save to load, relative to the user dir (.sav optional)
   --mode M         probe (vanilla behaviour, default) | active | turbo
   --hz N           mid-tick render rate (launcher default if omitted)
@@ -81,7 +87,9 @@ while [ $# -gt 0 ]; do
         --wake-one-opt|--no-wake-one-opt|--range-prefilter|--range-prefilter-shadow|\
         --no-range-prefilter|\
         --blood-hyperlane|--blood-hyperlane-shadow|--hyperlane-probe|--prefetch-handles|\
-        --no-mesh-inst-anim)
+        --no-mesh-inst-anim|--mtl-profile|--tex-rotate|--no-tex-rotate|\
+        --glyph-pbo|--no-glyph-pbo|--no-backbuffer-msaa|--keep-backbuffer-msaa|\
+        --skin-blend|--no-skin-blend)
             extra+=("$1") ;;
         --target-fps|--warp-min|--warp-max|--threads|--ship-chunk|--sim-share|--prefer|\
         --particle-cap|--trail-thin|--mesh-lod-px|--mesh-lod-ratio|--mesh-lod-max-r|\
@@ -273,5 +281,7 @@ fi
 echo "--- counters when the command fired"
 new_log | grep -E 'stats\(auto_cmd\)' | sed 's/^.*] /  /' || true
 echo "--- counters at exit"
-new_log | grep -E '(stats|fps|warp|gl_opt|cursor|mesh_opt|idle_sleep|chunk_opt|target_memo|country_pair_memo|damage_memo|governor|particle_cap|trail_thin|half_rate_fx|mesh_batch|emitter_guard|stutter_guard|hitch|hitch_detail|tick_ema|vblank|wake_one|blood_hyperlane|range_prefilter|prefetch_all)\(exit\)|gl_mt\(init\)' | sed 's/^.*] /  /' ||
+new_log | grep -E '(stats|fps|warp|gl_opt|cursor|mesh_opt|idle_sleep|chunk_opt|target_memo|country_pair_memo|damage_memo|governor|particle_cap|trail_thin|half_rate_fx|mesh_batch|emitter_guard|stutter_guard|hitch|hitch_detail|tick_ema|vblank|wake_one|blood_hyperlane|range_prefilter|prefetch_all|mtl_prof|tex_rotate|glyph_pbo|backbuffer_msaa)\(exit\)|gl_mt\(init\)' | sed 's/^.*] /  /' ||
     { echo "  (no exit stats; last periodic:)"; new_log | grep 'stats(periodic)' | tail -n 5; }
+# A running count, logged as skinned programs are built; absent when none blend.
+new_log | grep 'mesh_batch b3_skin_blend_progs=' | tail -n 1 | sed 's/^.*] /  /' || true

@@ -589,11 +589,315 @@ static void test_skinned(void) {
     CGLDestroyPixelFormat(format);
 }
 
+/* ---- W2A: one blended bone matrix ------------------------------------------ */
+
+/* The game's skinning code as dumped, and the little of its shader it needs. */
+#define GAME_BLOCK(loop) \
+    "\t\t\tfloat4 vSkinnedPosition = float4( 0, 0, 0, 0 );\n" \
+    "\t\t\tfloat3 vSkinnedNormal = float3( 0, 0, 0 );\n" \
+    "\t\t\tfloat3 vSkinnedTangent = float3( 0, 0, 0 );\n" \
+    "\t\t\tfloat3 vSkinnedBitangent = float3( 0, 0, 0 );\n" \
+    "\n" \
+    "\t\t\tfloat4 vWeight = float4( v.vBoneWeight.xyz, 1.0f - v.vBoneWeight.x - " \
+    "v.vBoneWeight.y - v.vBoneWeight.z );\n" \
+    "\n" \
+    loop
+#define GAME_LOOP \
+    "\t\t\tfor( int i = 0; i < PDXMESH_MAX_INFLUENCE; ++i )\n" \
+    "\t\t    {\n" \
+    "\t\t\t\tint nIndex = int( v.vBoneIndex[i] );\n" \
+    "\t\t\t\tfloat4x4 mat = GetConstantBufferArrayEntry_matBones(nIndex);\n" \
+    "\t\t\t\tvSkinnedPosition += mul( mat, vPosition ) * vWeight[i];\n" \
+    "\n" \
+    "\t\t\t\tfloat3 vNormal = mul( CastTo3x3(mat), v.vNormal );\n" \
+    "\t\t\t\tfloat3 vTangent = mul( CastTo3x3(mat), v.vTangent.xyz );\n" \
+    "\t\t\t\tfloat3 vBitangent = cross( vNormal, vTangent ) * v.vTangent.w;\n" \
+    "\n" \
+    "\t\t\t\tvSkinnedNormal += vNormal * vWeight[i];\n" \
+    "\t\t\t\tvSkinnedTangent += vTangent * vWeight[i];\n" \
+    "\t\t\t\tvSkinnedBitangent += vBitangent * vWeight[i];\n" \
+    "\t\t\t}\n"
+#define GAME_VS(influences, block) HEAD \
+    "#define static\n#define float4 vec4\n#define float3 vec3\n" \
+    "uniform vec4 UNIFORM2[200];\n" \
+    "mat4 GetConstantBufferArrayEntry_matBones(int n) { return mat4(UNIFORM2[4 * n], " \
+    "UNIFORM2[1 + 4 * n], UNIFORM2[2 + 4 * n], UNIFORM2[3 + 4 * n]); }\n" \
+    "vec4 mul( mat4 X, vec4 Y ) { return X * Y; }\n" \
+    "vec3 mul( mat3 X, vec3 Y ) { return X * Y; }\n" \
+    "mat3 CastTo3x3( in mat4 M ) { return mat3(M); }\n" \
+    "static const int PDXMESH_MAX_INFLUENCE = " influences ";\n" \
+    "struct V { vec3 vPosition; vec3 vNormal; vec4 vTangent; vec4 vBoneIndex; " \
+    "vec3 vBoneWeight; };\n" \
+    "attribute vec3 in_POSITION;\nattribute vec3 in_TEXCOORD0;\n" \
+    "attribute vec4 in_TEXCOORD1;\nattribute vec4 in_TEXCOORD4;\n" \
+    "attribute vec3 in_TEXCOORD5;\n" \
+    "varying vec3 v_TEXCOORD0;\nvarying vec3 v_TEXCOORD1;\nvarying vec3 v_TEXCOORD2;\n" \
+    "varying vec4 v_TEXCOORD5;\n" \
+    "void main() {\n" \
+    "\t\t\tV v = V( in_POSITION, in_TEXCOORD0, in_TEXCOORD1, in_TEXCOORD4, in_TEXCOORD5 );\n" \
+    "\t\t\tfloat4 vPosition = float4( v.vPosition.xyz, 1.0 );\n" \
+    block \
+    "    vec4 world = WorldMatrix * vSkinnedPosition;\n" \
+    "    v_TEXCOORD5 = world / WorldMatrix[3][3];\n" \
+    "    gl_Position = ViewProjectionMatrix * world;\n" \
+    "    v_TEXCOORD0 = normalize( mat3(WorldMatrix) * normalize( vSkinnedNormal ) );\n" \
+    "    v_TEXCOORD1 = normalize( mat3(WorldMatrix) * normalize( vSkinnedTangent ) );\n" \
+    "    v_TEXCOORD2 = normalize( mat3(WorldMatrix) * normalize( vSkinnedBitangent ) );\n}\n"
+
+static const char VS_GAME[] = GAME_VS("4", GAME_BLOCK(GAME_LOOP));
+static const char FS_PLAIN[] = HEAD "void main() { gl_FragColor = vec4( 1.0 ); }\n";
+
+static void test_rewrite_skin(void) {
+    static const char *const kept[] = {
+        GAME_VS("2", GAME_BLOCK(GAME_LOOP)),        /* not four influences */
+        /* something else adds to an accumulator before the loop */
+        GAME_VS("4", GAME_BLOCK("\t\t\tvSkinnedNormal += v.vNormal;\n" GAME_LOOP)),
+        /* the loop does one thing more */
+        GAME_VS("4", GAME_BLOCK("\t\t\tfor( int i = 0; i < PDXMESH_MAX_INFLUENCE; ++i )\n"
+                                "\t\t    {\n\t\t\t}\n")),
+        /* the block twice */
+        GAME_VS("4", GAME_BLOCK(GAME_LOOP) "{\n" GAME_BLOCK(GAME_LOOP) "}\n"),
+    };
+    static char out[16384];
+    bs_inst_layout l;
+    unsetenv("BS_SKIN_BLEND");                  /* on by default */
+    CHECK(bs_inst_rewrite(VS_GAME, FS_PLAIN, out, sizeof out, &l) && l.skin_blended);
+    CHECK(!strstr(out, "for( int i") && !strstr(out, "float4x4 mat ="));
+    CHECK(strstr(out, "mat4 M_ = GetConstantBufferArrayEntry_matBones(int(v.vBoneIndex.x))"
+                      " * vWeight.x"));
+    CHECK(strstr(out, "vBoneIndex.w)) * vWeight.w;\n\t\t\tmat3 R_ = mat3(M_);\n"));
+    CHECK(strstr(out, "cross(vSkinnedNormal, vSkinnedTangent) * v.vTangent.w;\n"
+                      "    vec4 world = WorldMatrix * vSkinnedPosition;\n"));
+    CHECK(strstr(out, "#define WorldMatrix mat4(bs_inst_m0"));
+    setenv("BS_SKIN_BLEND", "0", 1);
+    CHECK(bs_inst_rewrite(VS_GAME, FS_PLAIN, out, sizeof out, &l) && !l.skin_blended);
+    CHECK(strstr(out, GAME_BLOCK(GAME_LOOP)) && !strstr(out, "M_"));
+    setenv("BS_SKIN_BLEND", "1", 1);
+    for (size_t i = 0; i < sizeof kept / sizeof *kept; i++) {
+        CHECK(bs_inst_rewrite(kept[i], FS_PLAIN, out, sizeof out, &l) && !l.skin_blended);
+        CHECK(!strstr(out, "M_ ="));
+    }
+    unsetenv("BS_SKIN_BLEND");
+}
+
+/* Writes one of the skinned shader's outputs, unrounded. */
+static const char FS_PROBE[] =
+    "#version 120\nuniform int What;\n"
+    "varying vec3 v_TEXCOORD0;\nvarying vec3 v_TEXCOORD1;\nvarying vec3 v_TEXCOORD2;\n"
+    "varying vec4 v_TEXCOORD5;\n"
+    "void main() {\n"
+    "    vec3 c = What == 0 ? v_TEXCOORD0 : What == 1 ? v_TEXCOORD1\n"
+    "           : What == 2 ? v_TEXCOORD2 : v_TEXCOORD5.xyz;\n"
+    "    gl_FragColor = vec4( 0.5 + 0.5 * c, 1.0 );\n}\n";
+
+typedef struct { int drawn, coverage; float max; } diff;
+
+/* Five stock draws against one stock draw plus four instances. */
+static diff compare_fleet(GLint world, const bs_mesh_rec *fleet) {
+    static float one[BIG * BIG * 4], inst[BIG * BIG * 4];
+    static const float clear[4] = { 1, 0, 1, 0 };
+    glClearColor(clear[0], clear[1], clear[2], clear[3]);
+    glClear(GL_COLOR_BUFFER_BIT);
+    for (int i = 0; i < SHIPS; i++) {
+        glUniform4fv(world, 4, fleet[i].m);
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, NULL);
+    }
+    glReadPixels(0, 0, BIG, BIG, GL_RGBA, GL_FLOAT, one);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glUniform4fv(world, 4, fleet[0].m);
+    bs_inst_begin(fleet, SHIPS);
+    bs_inst_anim_group(false);
+    glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, NULL);
+    bs_inst_after_draw(GL_TRIANGLES, 6, 0);
+    CHECK(bs_inst_end());
+    glReadPixels(0, 0, BIG, BIG, GL_RGBA, GL_FLOAT, inst);
+    diff d = { 0, 0, 0 };
+    for (int i = 0; i < BIG * BIG * 4; i += 4) {
+        const bool a = memcmp(one + i, clear, sizeof clear) != 0;
+        const bool b = memcmp(inst + i, clear, sizeof clear) != 0;
+        d.drawn += a;
+        if (a != b) d.coverage++;
+        else
+            for (int c = 0; c < 4; c++) {
+                const float e = fabsf(one[i + c] - inst[i + c]);
+                if (e > d.max || isnan(e)) d.max = e;
+            }
+    }
+    return d;
+}
+
+static GLuint skinned_program(const char *vs, const char *fs, const float *bones) {
+    static const struct { const char *name; GLuint at; } in[] = {
+        { "in_POSITION", 0 }, { "in_TEXCOORD0", 1 }, { "in_TEXCOORD1", 2 },
+        { "in_TEXCOORD2", 3 }, { "in_TEXCOORD3", 4 }, { "in_TEXCOORD4", 5 },
+        { "in_TEXCOORD5", 6 } };
+    static const float identity[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    const GLuint p = glCreateProgram(), v = shader(GL_VERTEX_SHADER, vs),
+                 f = shader(GL_FRAGMENT_SHADER, fs);
+    glAttachShader(p, v);
+    glAttachShader(p, f);
+    for (size_t i = 0; i < sizeof in / sizeof *in; i++)
+        glBindAttribLocation(p, in[i].at, in[i].name);
+    glLinkProgram(p);
+    glDeleteShader(v);
+    glDeleteShader(f);
+    GLint ok = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    CHECK(ok);
+    glUseProgram(p);
+    glUniform4fv(glGetUniformLocation(p, "UNIFORM0[0]"), 4, identity);
+    glUniform4fv(glGetUniformLocation(p, "UNIFORM2[0]"), 200, bones);
+    for (int t = 0; t < 16; t++) {
+        char name[8];
+        snprintf(name, sizeof name, "tex%d", t);
+        const GLint where = glGetUniformLocation(p, name);
+        if (where >= 0) glUniform1i(where, t);
+    }
+    return p;
+}
+
+/* A quad whose corners mix four rotated and moved bones, on the synthetic
+ * shader and on each dumped skinned ship shader. */
+static void test_skin_blend(void) {
+    const CGLPixelFormatAttribute attrs[] = {
+        kCGLPFAOpenGLProfile, (CGLPixelFormatAttribute)kCGLOGLPVersion_Legacy,
+        kCGLPFAColorSize, (CGLPixelFormatAttribute)32, (CGLPixelFormatAttribute)0 };
+    CGLPixelFormatObj format = NULL;
+    CGLContextObj ctx = NULL;
+    GLint count = 0;
+    CHECK(!CGLChoosePixelFormat(attrs, &format, &count) && format);
+    CHECK(format && !CGLCreateContext(format, NULL, &ctx) && ctx);
+    if (!ctx) return;
+    CGLSetCurrentContext(ctx);
+
+    GLuint fbo, color, vb, ib;
+    glGenTextures(1, &color);
+    glBindTexture(GL_TEXTURE_2D, color);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F_ARB, BIG, BIG, 0, GL_RGBA, GL_FLOAT, NULL);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glGenFramebuffersEXT(1, &fbo);
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, fbo);
+    glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D,
+                              color, 0);
+    CHECK(glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT) == GL_FRAMEBUFFER_COMPLETE_EXT);
+    glViewport(0, 0, BIG, BIG);
+
+    /* position, normal, tangent, uv, bone indices, weights (the 4th is 1 - sum) */
+    static const float quad[4][19] = {
+        { -.15f, -.15f, 0,  0, 0, 1,        1, 0, 0, 1,        0, 0,  46, 47, 48, 49,  .4f, .3f, .2f },
+        {  .15f, -.15f, 0,  .6f, 0, .8f,    .8f, 0, -.6f, 1,   1, 0,  49, 48, 46, 47,  .1f, .2f, .3f },
+        {  .15f,  .15f, 0,  0, .6f, .8f,    1, 0, 0, -1,       1, 1,  47, 49, 48, 46,  .25f, .25f, .25f },
+        { -.15f,  .15f, 0,  .48f, .6f, .64f, .8f, 0, -.6f, -1, 0, 1,  48, 46, 49, 47,  .7f, .1f, .1f } };
+    static const unsigned short index[] = { 0, 1, 2, 0, 2, 3 };
+    static const struct { GLuint at; int size, offset; } in[] = {
+        { 0, 3, 0 }, { 1, 3, 3 }, { 2, 4, 6 }, { 3, 2, 10 }, { 5, 4, 12 }, { 6, 3, 16 } };
+    glGenBuffers(1, &vb);
+    glBindBuffer(GL_ARRAY_BUFFER, vb);
+    glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+    glGenBuffers(1, &ib);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof index, index, GL_STATIC_DRAW);
+    for (size_t i = 0; i < sizeof in / sizeof *in; i++) {
+        glVertexAttribPointer(in[i].at, in[i].size, GL_FLOAT, 0, sizeof quad[0],
+                              (const void *)(sizeof(float) * (size_t)in[i].offset));
+        glEnableVertexAttribArray(in[i].at);
+    }
+
+    static const float at[SHIPS][2] = {
+        { -0.6f, -0.6f }, { 0.6f, -0.6f }, { 0.0f, 0.0f }, { -0.6f, 0.6f }, { 0.6f, 0.6f } };
+    static bs_mesh_rec fleet[SHIPS];
+    for (int i = 0; i < SHIPS; i++) pose(fleet[i].m, at[i][0], at[i][1], 0.3f * (float)i);
+    /* [0]: the four bones differ only in position; [1]: in rotation too. */
+    static float bones[2][50][16];
+    for (int k = 0; k < 2; k++)
+        for (int b = 0; b < 50; b++) {
+            const int q = b - 46;
+            pose(bones[k][b], 0.03f * (float)(q & 1), 0.02f * (float)(q & 2),
+                 k ? 0.25f * (float)q : 0.4f);
+        }
+
+    static const int progs[] = { 0, 412, 430, 799 };    /* 0: the synthetic one */
+    for (size_t n = 0; n < sizeof progs / sizeof *progs; n++) {
+        char *vs = NULL, *fs = NULL, name[16] = "synthetic";
+        if (progs[n]) {
+            char path[64];
+            snprintf(path, sizeof path, "/tmp/bs_shaders/prog%d.vert", progs[n]);
+            vs = slurp(path);
+            snprintf(path, sizeof path, "/tmp/bs_shaders/prog%d.frag", progs[n]);
+            fs = slurp(path);
+            snprintf(name, sizeof name, "prog%d", progs[n]);
+            if (!vs || !fs) {
+                printf("test_inst: no %s dump, skinned shader not tested\n", name);
+                free(vs);
+                free(fs);
+                continue;
+            }
+        }
+        const char *source = vs ? vs : VS_GAME;
+        for (int blend = 0; blend < 2; blend++) {
+            setenv("BS_SKIN_BLEND", blend ? "1" : "0", 1);
+            while (glGetError() != GL_NO_ERROR) {}
+            bs_inst_reset();
+            float worst[4] = { 0 }, same_rotation = 0;
+            int drawn = 0, coverage = 0;
+            const GLuint probe = skinned_program(source, FS_PROBE, bones[0][0]);
+            for (int k = 0; k < 2; k++) {
+                glUseProgram(probe);
+                glUniform4fv(glGetUniformLocation(probe, "UNIFORM2[0]"), 200, bones[k][0]);
+                for (int what = 0; what < 4; what++) {
+                    glUniform1i(glGetUniformLocation(probe, "What"), what);
+                    const diff d = compare_fleet(glGetUniformLocation(probe, "UNIFORM1[0]"),
+                                                 fleet);
+                    drawn = d.drawn;
+                    coverage += d.coverage;
+                    if (!k) same_rotation = fmaxf(same_rotation, d.max);
+                    else worst[what] = d.max;
+                }
+            }
+            /* The game's own pixel shader, where there is one. */
+            diff real = { 0, 0, 0 };
+            if (fs) {
+                const GLuint p = skinned_program(source, fs, bones[0][0]);
+                real = compare_fleet(glGetUniformLocation(p, "UNIFORM1[0]"), fleet);
+                CHECK(real.drawn > 500 && !real.coverage && real.max <= 1.0f / 255);
+            }
+            bs_inst_stats s;
+            bs_inst_get_stats(&s);
+            const uint64_t programs = fs ? 2 : 1;
+            CHECK(s.anim_progs_ok == programs && !s.progs_fallback && !s.gl_errors &&
+                  !s.mismatches && s.skin_blend_progs == (blend ? programs : 0));
+            CHECK(drawn > 500 && !coverage && same_rotation < 1e-4f);
+            /* normal, tangent and world position are the same sums */
+            CHECK(worst[0] < 1e-4f && worst[1] < 1e-4f && worst[3] < 1e-4f);
+            /* the bitangent is the approximation, and shows the blend ran */
+            if (blend) CHECK(worst[2] > 1e-3f && worst[2] < 0.1f);
+            else CHECK(worst[2] < 1e-4f);
+            CHECK(glGetError() == GL_NO_ERROR);
+            printf("test_inst: %s skin_blend=%d blended_progs=%llu drawn=%d coverage_diff=%d "
+                   "max_diff same_rotation=%.6f rotated: normal=%.6f tangent=%.6f "
+                   "bitangent=%.6f position=%.6f", name, blend,
+                   (unsigned long long)s.skin_blend_progs, drawn, coverage, same_rotation,
+                   worst[0], worst[1], worst[2], worst[3]);
+            if (fs) printf(" game_fs: drawn=%d max=%.6f", real.drawn, real.max);
+            printf("\n");
+        }
+        free(vs);
+        free(fs);
+    }
+    unsetenv("BS_SKIN_BLEND");
+    bs_inst_reset();
+    CGLSetCurrentContext(NULL);
+    CGLDestroyContext(ctx);
+    CGLDestroyPixelFormat(format);
+}
+
 int main(void) {
     test_rewrite();
     test_real_shaders();
     test_gl();
     test_skinned();
+    test_rewrite_skin();
+    test_skin_blend();
     printf("test_inst: %s\n", failures ? "FAIL" : "PASS");
     return failures != 0;
 }

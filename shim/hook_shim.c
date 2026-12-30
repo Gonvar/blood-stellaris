@@ -25,6 +25,8 @@
  *                    opt-in performance patches, see perf.h
  *   BS_GL_ORPHAN, BS_CURSOR_DEDUP, BS_ADAPTIVE_LOD, BS_PARTICLE_CAP, ...
  *                    opt-in render patches, see gl_opt.h
+ *   BS_MTL_PROFILE, BS_TEX_ROTATE, BS_GLYPH_PBO, BS_BACKBUFFER_MSAA
+ *                    GPU profiler and the GL -> Metal fixes, see gl_opt.h
  *   BS_MESH_SORT, BS_MESH_LOD, BS_MESH_CENSUS, ...
  *                    opaque mesh queue, see mesh_opt.h
  */

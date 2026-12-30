@@ -13,6 +13,7 @@ fail() { echo "FAIL: $*"; cat "$LOG"; exit 1; }
 ./test_play
 ./test_mesh
 ./test_inst
+./test_gl
 
 read -r HOT ADRP SITE GATE RENDER <<<"$(./test_target --offsets)"
 OFFSETS="$HOT:entry,$ADRP,$SITE"
@@ -93,6 +94,14 @@ BS_DRY_RUN=1 BS_CHUNK_OPT=1 BS_TARGET_MEMO=1 BS_COUNTRY_PAIR_MEMO=1 BS_DAMAGE_ME
 [ "$rc" = 3 ] || fail "phase4b: dry run must report refused patches (rc=$rc)"
 grep -q 'perf: 0/' "$LOG" || fail "phase4b: something was patched"
 ! grep -q 'verified and installed' "$LOG" || fail "phase4b: patched a foreign binary"
+
+# Phase 9A patches refuse a foreign binary too.
+rc=0
+BS_DRY_RUN=1 BS_MTL_PROFILE=1 BS_TEX_ROTATE=1 BS_GLYPH_PBO=1 BS_BACKBUFFER_MSAA=0 \
+    run probe "$STUB" >/dev/null || rc=$?
+[ "$rc" = 3 ] || fail "phase9a: dry run must report refused patches (rc=$rc)"
+grep -q 'gl_opt: 0/7 patches' "$LOG" || fail "phase9a: something was patched"
+! grep -q 'verified and installed' "$LOG" || fail "phase9a: patched a foreign binary"
 
 # Dry run: patches, then exits before main() prints anything.
 out="$(BS_DRY_RUN=1 run probe "$STUB")" || fail "dry run status"

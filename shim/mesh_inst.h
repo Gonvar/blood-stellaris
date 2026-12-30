@@ -17,6 +17,11 @@
  * representative's upload is copied to the clone like every other uniform, so
  * instances of a skinned ship move and turn on their own but share its pose.
  *
+ * Blended skinning (W2A): where the clone's vertex shader holds the game's
+ * four-influence skinning loop verbatim, it blends the four bone matrices once
+ * instead. Only instances are affected; the representative keeps the stock
+ * program. BS_SKIN_BLEND=0 keeps the loop.
+ *
  * Env: BS_DUMP_SHADERS=dir writes each program's original and rewritten source.
  * Main thread only.
  */
@@ -33,6 +38,7 @@
 typedef struct {
     char array[64];             /* uniform array holding WorldMatrix */
     int column[4];              /* its element per matrix column */
+    bool skin_blended;          /* the skinning loop was replaced */
 } bs_inst_layout;
 
 /* Rewrite a vertex shader into `out`. False if the shaders do not match the
@@ -68,7 +74,9 @@ typedef struct {
         /* calls and instances for animated groups (also in calls and recs) */
         anim_calls, anim_recs,
         /* programs that read the bone palette (also in progs_*) */
-        anim_progs_ok, anim_progs_fallback;
+        anim_progs_ok, anim_progs_fallback,
+        /* clones with the blended bone matrix */
+        skin_blend_progs;
 } bs_inst_stats;
 void bs_inst_get_stats(bs_inst_stats *out);
 void bs_inst_reset(void);       /* stats and cached programs; the tests use it */

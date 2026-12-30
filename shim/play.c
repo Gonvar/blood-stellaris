@@ -887,7 +887,10 @@ static void present_detour(void *gfx) {
         if (!V.vblank_tried) bs_play_vblank_start();
         vblank_hold();
     }
+    const bool timed = bs_gl_times_present();
+    const uint64_t swap_start = timed ? cntvct() : 0;
     present_orig(gfx);
+    const uint64_t swap_end = timed ? cntvct() : 0;
     if (!main) return;
     if (swaps) {
         const uint64_t now = cntvct();
@@ -897,6 +900,7 @@ static void present_detour(void *gfx) {
         h.vblank_holds = note_photon(now);
         note_present(now);
         bs_fps_frame_ctx(&g_fps, now, &h);
+        if (timed) bs_gl_present_sample(to_ns(swap_end - swap_start), h.ticks_run != 0);
         bs_gl_frame(&g_fps, now, V.game_paused);
     }
     if (V.frame_cb) V.frame_cb();
@@ -1088,6 +1092,7 @@ void bs_play_counts(unsigned *requested, unsigned *installed) {
 void bs_play_reset_fps(void) {
     if (!V.meter_live) return;
     bs_fps_reset(&g_fps);
+    bs_gl_reset_stats();
     memset(V.holds, 0, sizeof V.holds);
     V.judder = V.prev_holds = 0;
 }

@@ -4,3 +4,5 @@ libblood_stub.dylib
 test_perf
 test_play
 test_mesh
+test_inst
+test_gl
