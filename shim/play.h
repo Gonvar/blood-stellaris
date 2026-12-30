@@ -84,6 +84,11 @@ uint32_t bs_tick_is_last(uint32_t index);
 void bs_play_test_turn_end(uint64_t now);       /* a warp batch just ended */
 void bs_play_test_present(uint64_t now);        /* a frame was swapped */
 void bs_play_test_pump_flag(const uint8_t *flag);
+/* CGameIdler::Idle's cull call. After a pump's render it empties the six views'
+ * draw queues first (`clear` per queue), or the outer frame draws both culls. */
+uintptr_t bs_play_cull(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e,
+                       uintptr_t f, double g, double h);
+void bs_play_test_queues(void (*const clear[3])(uint32_t), void *orig);
 
 /* The type of each EMA: micro, daily, monthly (cntvct units). */
 void bs_play_tick_costs(uint64_t out[3]);

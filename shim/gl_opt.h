@@ -101,9 +101,23 @@ void bs_fx_get_stats(bs_fx_stats *out);
 
 /* Drop entries of draw queue `queue` whose vtable is not the emitter's or whose
  * instance pointer is implausible. Returns how many; `base` is the image.
+ * A pointer listed twice for one type is kept once.
  * With a particle cap (bs_fx_config) it then thins each particle type, which
  * the return value does not count, and the append cutoff stays off. */
 uint32_t bs_emitter_sanitize(const uint8_t *base, uint32_t queue);
+/* Flicker diagnostic (main thread). _note adds the emitters draw queue `queue`
+ * is about to draw (call after _sanitize: it reads them); _frame_end closes a
+ * presented frame, `pump` for one rendered mid-tick. */
+typedef struct {
+    uint64_t frames_with_particles, empty_render_frames;
+    uint64_t pump_frames, pump_emitters, main_frames, main_emitters;
+    uint64_t deduped;       /* repeats _sanitize removed from a type's list */
+} bs_emitter_frames;
+/* Entries listed in draw queue `queue`, without reading any emitter. */
+uint64_t bs_emitter_listed(const uint8_t *base, uint32_t queue);
+void bs_emitter_note(const uint8_t *base, uint32_t queue);
+void bs_emitter_frame_end(bool pump);
+void bs_emitter_get_frames(bs_emitter_frames *out);
 
 /* ---- light texture rotation, glyph PBO, back buffer, frame stats --------- */
 

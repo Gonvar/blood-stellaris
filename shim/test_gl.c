@@ -1655,6 +1655,45 @@ static uint32_t fx_frame(const uint8_t *base, int32_t sparks, int *coronas,
     return dead;
 }
 
+/* A pointer queued twice for a type is drawn once; two types may share it, and
+ * the dead ones count as dropped, not as repeats. */
+static void test_emitter_dedup(void) {
+    uint8_t *base = calloc(1, 0x35c7000);
+    CHECK(base != NULL);
+    static uintptr_t emitter[3][16], twice[7], shared[2];
+    static uint8_t entries[2 * 0x20];
+    static int16_t index[2] = { 0, 1 };
+    for (int i = 0; i < 2; i++) emitter[i][0] = (uintptr_t)base + 0x356aa68;
+    emitter[2][0] = 0x1234;                     /* freed */
+    const uintptr_t a = (uintptr_t)emitter[0], b = (uintptr_t)emitter[1],
+                    dead = (uintptr_t)emitter[2];
+    memcpy(twice, (uintptr_t[]){ a, b, dead, a, b, dead, a }, sizeof twice);
+    shared[0] = shared[1] = a;
+    const uintptr_t lists[2] = { (uintptr_t)twice, (uintptr_t)shared },
+                    at = (uintptr_t)index, all = (uintptr_t)entries;
+    const int32_t n[2] = { 7, 2 }, two = 2;
+    for (int i = 0; i < 2; i++) {
+        memcpy(entries + 0x20 * i + 0x10, &lists[i], 8);
+        memcpy(entries + 0x20 * i + 0x1c, &n[i], 4);
+    }
+    memcpy(base + 0x35c6b70 + 8, &at, 8);
+    memcpy(base + 0x35c6b70 + 0x14, &two, 4);
+    memcpy(base + 0x35c6ac8 + 8, &all, 8);
+
+    bs_emitter_frames before, after;
+    bs_emitter_get_frames(&before);
+    CHECK(bs_emitter_listed(base, 0) == 9);
+    CHECK(bs_emitter_sanitize(base, 0) == 2);
+    bs_emitter_get_frames(&after);
+    CHECK(after.deduped - before.deduped == 4);
+    CHECK(bs_emitter_listed(base, 0) == 3);
+    CHECK(twice[0] == a && twice[1] == b && shared[0] == a);
+    CHECK(bs_emitter_sanitize(base, 0) == 0);   /* 4 more queues draw it */
+    bs_emitter_get_frames(&before);
+    CHECK(before.deduped == after.deduped);
+    free(base);
+}
+
 static void test_particle_thinning(void) {
     uint8_t *base = calloc(1, 0x35c7000);
     CHECK(base != NULL);
@@ -1730,6 +1769,7 @@ static void test_particle_thinning(void) {
 
 int main(void) {
     test_small();
+    test_emitter_dedup();
     test_particle_thinning();
     const CGLPixelFormatAttribute attrs[] = { kCGLPFAAccelerated, kCGLPFAColorSize,
                                               (CGLPixelFormatAttribute)24,

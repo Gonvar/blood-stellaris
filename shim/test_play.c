@@ -938,6 +938,38 @@ static void test_real_blood(void) {
     bs_play_shutdown();
 }
 
+static char queue_calls[64];
+static unsigned queue_n;
+static void clear_mesh(uint32_t q) { queue_calls[queue_n++] = (char)('a' + q); }
+static void clear_emit(uint32_t q) { queue_calls[queue_n++] = (char)('A' + q); }
+static void clear_other(uint32_t q) { queue_calls[queue_n++] = (char)('0' + q); }
+static uintptr_t fake_cull(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e,
+                           uintptr_t f, double g, double h) {
+    queue_calls[queue_n++] = '.';
+    return a + b + c + d + e + f + (uintptr_t)g + (uintptr_t)h;
+}
+static void no_render(void *p, uint64_t run_sim) { (void)p, (void)run_sim; }
+
+/* A pump's render makes the next cull start from empty queues, once. */
+static void test_queue_reset(void) {
+    void (*const clear[3])(uint32_t) = { clear_mesh, clear_emit, clear_other };
+    static uint8_t game[0x600];
+    bs_play_test_queues(clear, (void *)fake_cull);
+    bs_play_render(no_render, game, 1);
+    CHECK(bs_play_cull(1, 2, 3, 4, 5, 6, 7.0, 8.0) == 36);
+    CHECK(queue_n == 1);
+    game[0x5b8] = 1;                        /* two pumps in one turn */
+    bs_play_render(no_render, game, 0);
+    bs_play_render(no_render, game, 0);
+    game[0x5b8] = 0;
+    queue_n = 0;
+    bs_play_cull(0, 0, 0, 0, 0, 0, 0, 0);
+    CHECK(queue_n == 19 && !memcmp(queue_calls, "aA0bB1cC2dD3eE4fF5.", 19));
+    queue_n = 0;
+    bs_play_cull(0, 0, 0, 0, 0, 0, 0, 0);
+    CHECK(queue_n == 1);
+}
+
 static void test_emitter_guard(void) {
     uint8_t *base = calloc(1, 0x35c7000);
     const uintptr_t vt = (uintptr_t)base + 0x356aa68;
@@ -973,6 +1005,25 @@ static void test_emitter_guard(void) {
     CHECK(left == 3 && list[0] == (uintptr_t)emitters[0] &&
           list[1] == (uintptr_t)emitters[3] && list[2] == (uintptr_t)emitters[5]);
     CHECK(bs_emitter_sanitize(base, 2) == 0);
+
+    /* Frame counters: of the 3 kept, the two with an instance and bit 0 draw. */
+    emitters[0][0x68 / 8] = emitters[3][0x68 / 8] = emitters[5][0x68 / 8] = 1;
+    bs_emitter_frames f;
+    bs_emitter_frame_end(false);            /* no particle pass: not a frame */
+    bs_emitter_note(base, 2);
+    bs_emitter_note(base, 0);
+    bs_emitter_frame_end(false);
+    bs_emitter_note(base, 2);
+    bs_emitter_frame_end(true);
+    bs_emitter_note(base, 0);               /* drew, nothing queued */
+    bs_emitter_note(base, 6);
+    bs_emitter_frame_end(true);
+    bs_emitter_get_frames(&f);
+    CHECK(f.frames_with_particles == 2 && f.empty_render_frames == 1);
+    CHECK(f.main_frames == 1 && f.main_emitters == 2);
+    CHECK(f.pump_frames == 2 && f.pump_emitters == 2);
+    CHECK(f.deduped == 0);
+    CHECK(bs_emitter_listed(base, 2) == 3 && bs_emitter_listed(base, 6) == 0);
     free(base);
 }
 
@@ -996,6 +1047,7 @@ int main(void) {
     test_fx();
     test_real_blood();
     test_emitter_guard();
+    test_queue_reset();
     printf("test_play: %s\n", failures ? "FAIL" : "PASS");
     return failures != 0;
 }

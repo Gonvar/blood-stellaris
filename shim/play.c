@@ -72,6 +72,22 @@ static const site VSYNC_SITES[] = { { 0x26c5760, 0x80, 0x15f95e71dfb019a7ull } }
 /* CGameIdler::Idle's frame limiter, and the save task's 1 ms completion poll. */
 static const site LIMITER_SITES[] = { { 0x7ac178, 0x54, 0x26bf0fbeee98139bull } };
 static const site SAVE_WAIT_SITES[] = { { 0xc1f340, 0x48, 0x6e1a40cce2a1e269ull } };
+/* CGameIdler::Idle empties the six views' draw queues, runs the sim turn
+ * (+0x7ac11c) and only then culls into them (+0x7ac280). A pump inside the turn
+ * is a whole Idle that leaves its own cull queued, so the outer cull appends to
+ * it: every mesh and emitter twice, plus the ones the sim has since freed. */
+#define DRAW_QUEUES 6u
+#define QUEUE_CLEARS 3u
+static const uint64_t QUEUE_CLEAR_OFFSETS[QUEUE_CLEARS] = { 0x255dfdc, 0x256a750, 0x24f74c8 };
+static const site QUEUE_SITES[] = {
+    { 0x7abaec, 0x94, 0x1265bb3d9856c6a2ull },     /* Idle's clears */
+    { 0x7ac10c, 0x14, 0x2e92f2eb59977a18ull },     /* its sim turn */
+    { 0x7ac244, 0x44, 0x7053f40dea91902aull },     /* its cull */
+    { 0x255dfdc, 0x38, 0x9d6d114b286cca50ull },    /* clear: meshes */
+    { 0x256a750, 0x94, 0x7fed4b6cc8c70c15ull },    /* clear: emitters */
+    { 0x24f74c8, 0x80, 0x3c8e4af84b825303ull },    /* clear: the third queue */
+    { 0x2483fd0, 0x40, 0x355c273587318b5bull },    /* cull */
+};
 /* What the tick-type prediction reads: the counter, the daily reset and date
  * advance, the month test and its date function, and the global itself. */
 static const site TICK_TYPE_SITES[] = {
@@ -144,6 +160,11 @@ static struct {
     uint64_t render_t0, frame_tick_base;
     bool pend_daily, pend_monthly, pend_save;
     uint32_t mid_run;
+    /* draw queues a pump left filled */
+    bool queue_reset, queue_live, queue_stale;
+    void (*queue_clear[QUEUE_CLEARS])(uint32_t);
+    const uint8_t *queue_base;      /* NULL in tests: nothing to count */
+    uint64_t pump_renders, queue_resets, stale_emitters;
     /* vblank */
     bool vblank_pace, vblank_tried;
     uint32_t battle_fps, pace_n, prev_holds;
@@ -181,6 +202,7 @@ void bs_play_config(void) {
     V.max_n = max_n < (long)V.min_n ? V.min_n : max_n > 300 ? 300 : (uint32_t)max_n;
     V.coalesce = env_long("BS_COALESCE_EVENTS", V.target_fps > 0) == 1;
     V.no_vsync = env_long("BS_NO_VSYNC", 0) == 1;
+    V.queue_reset = env_long("BS_QUEUE_RESET", 1) != 0;
     V.fps_on = env_long("BS_FPS", 1) != 0;
     V.force_present = env_long("BS_FORCE_PRESENT", 1) != 0;
     V.no_idle_sleep = env_long("BS_NO_IDLE_SLEEP", 0) == 1;
@@ -746,12 +768,49 @@ void bs_play_sleep_counts(uint64_t *skipped, uint64_t *passed) {
 
 void bs_play_note_idler(const void *idler) { note_idler(idler); }
 
+/* ---- draw queues --------------------------------------------------------- */
+
+/* The cull's arguments: six integer registers and two doubles. */
+typedef uintptr_t (*cull_fn)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t,
+                             double, double);
+static cull_fn cull_orig;
+
+static uintptr_t cull_detour(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e,
+                             uintptr_t f, double g, double h) {
+    if (V.queue_stale && pthread_main_np()) {
+        V.queue_stale = false;
+        V.queue_resets++;
+        for (uint32_t q = 0; q < DRAW_QUEUES; q++) {
+            if (V.queue_base) V.stale_emitters += bs_emitter_listed(V.queue_base, q);
+            for (uint32_t i = 0; i < QUEUE_CLEARS; i++) V.queue_clear[i](q);
+        }
+    }
+    return cull_orig(a, b, c, d, e, f, g, h);
+}
+
+uintptr_t bs_play_cull(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e,
+                       uintptr_t f, double g, double h) {
+    return cull_detour(a, b, c, d, e, f, g, h);
+}
+
+void bs_play_test_queues(void (*const clear[3])(uint32_t), void *orig) {
+    memcpy(V.queue_clear, clear, sizeof V.queue_clear);
+    *(void **)&cull_orig = orig;
+    V.queue_base = NULL;
+    V.queue_stale = false;
+}
+
 /* ---- rendering ----------------------------------------------------------- */
 
 void bs_play_render(bs_render_fn orig, void *idler, uint64_t run_sim) {
     if (bs_gl_wants_render())
         V.game_paused = ((const uint8_t *)idler)[IDLER_PAUSED] != 0;
     if (V.no_idle_sleep) note_idler(idler);
+    /* A pump's Idle has culled: its queues are for this frame only. */
+    if (((const uint8_t *)idler)[IDLER_IN_PUMP]) {
+        V.queue_stale = true;
+        V.pump_renders++;
+    }
     if (!V.gov_live) {
         orig(idler, run_sim);
         return;
@@ -897,6 +956,7 @@ static void present_detour(void *gfx) {
         V.presents++;
         bs_hitch h;
         frame_context(now, &h);
+        bs_emitter_frame_end(V.in_tick || V.in_save_wait);
         h.vblank_holds = note_photon(now);
         note_present(now);
         bs_fps_frame_ctx(&g_fps, now, &h);
@@ -959,7 +1019,7 @@ static bool done(const char *name, uint64_t offset, bs_hook_status rc) {
 
 static bool call_patch(const char *name, uint64_t offset, const site *sites,
                        size_t n, void *replacement, void *orig) {
-    static bs_hook hooks[5];
+    static bs_hook hooks[6];
     static unsigned used;
     V.requested++;
     if (used == COUNT_OF(hooks) || !verified(sites, n)) {
@@ -1061,6 +1121,13 @@ void bs_play_setup(const bs_image_info *img, void *blood, bool builtin_hooks,
         say("pacing: smooth_autosave=%d tick_type_ema=%d vblank_pace=%d battle_fps=%u",
             V.smooth_save, V.type_ema, V.vblank_pace, V.battle_fps);
     }
+    if (V.gov_live && V.queue_reset) {
+        V.queue_base = (const uint8_t *)img->base;
+        for (uint32_t i = 0; i < QUEUE_CLEARS; i++)
+            *(uintptr_t *)&V.queue_clear[i] = (uintptr_t)img->base + QUEUE_CLEAR_OFFSETS[i];
+        V.queue_live = call_patch("queue_reset", 0x7ac280, QUEUE_SITES, COUNT_OF(QUEUE_SITES),
+                                  (void *)cull_detour, &cull_orig);
+    }
     if (V.no_idle_sleep) {
         V.app_active = app_is_active;
         V.limiter_live = call_patch("idle_limiter", 0x7ac1c8, LIMITER_SITES,
@@ -1160,6 +1227,10 @@ void bs_play_log_stats(const char *why) {
             (unsigned long long)V.guard_armed, (unsigned long long)V.guard_mid,
             (unsigned long long)V.guard_saved, (unsigned long long)V.guard_yes,
             (unsigned long long)V.guard_blocked, V.guard_ms);
+    if (V.queue_live)
+        say("queue_reset(%s) pump_renders=%llu resets=%llu stale_emitters=%llu", why,
+            (unsigned long long)V.pump_renders, (unsigned long long)V.queue_resets,
+            (unsigned long long)V.stale_emitters);
     if (V.limiter_live || V.save_wait_live)
         say("idle_sleep(%s) skipped=%llu passed=%llu save_wait_sleeps=%llu "
             "save_wait_ms=%.1f save_wait_renders=%llu save_wait_gate_yes=%llu", why, (unsigned long long)V.sleep_skipped,

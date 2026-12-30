@@ -600,6 +600,30 @@ static int32_t thin_type(uintptr_t *list, int32_t n, uint8_t *stride_log2) {
     return kept ? kept : 1;           /* no type vanishes: list[0] is untouched */
 }
 
+/* Keeps the first of each pointer in a type's list: a repeat would add its glow
+ * twice. Open addressing, emptied by bumping the generation. */
+#define SEEN_BITS 16
+static struct { uintptr_t e; uint64_t gen; } seen[1u << SEEN_BITS];
+static uint64_t seen_gen, deduped;
+
+static int32_t dedup_list(uintptr_t *list, int32_t n) {
+    if (n < 2 || n > 1 << (SEEN_BITS - 1)) return n;
+    seen_gen++;
+    int32_t kept = 0;
+    for (int32_t k = 0; k < n; k++) {
+        const uintptr_t e = list[k];
+        uint32_t i = (uint32_t)((((uint64_t)e >> 4) * 0x9E3779B97F4A7C15ull) >>
+                                (64 - SEEN_BITS));
+        while (seen[i].gen == seen_gen && seen[i].e != e)
+            i = (i + 1) & ((1u << SEEN_BITS) - 1);
+        if (seen[i].gen == seen_gen) continue;
+        seen[i].e = e;
+        seen[i].gen = seen_gen;
+        list[kept++] = e;
+    }
+    return kept;
+}
+
 uint32_t bs_emitter_sanitize(const uint8_t *base, uint32_t queue) {
     if (queue >= EMIT_QUEUES) return 0;
     const uint8_t *used = base + EMIT_USED_OFFSET + queue * 0x18;
@@ -627,6 +651,9 @@ uint32_t bs_emitter_sanitize(const uint8_t *base, uint32_t queue) {
             else
                 log_reject(list[k], base);
         dropped += (uint32_t)(n - kept);
+        const int32_t unique = dedup_list(list, kept);
+        deduped += (uint64_t)(kept - unique);
+        kept = unique;
         if (FX.cap && kept) {
             const int32_t live = kept;
             kept = thin_type(list, live, &FX.stride_log2[queue][t]);
@@ -636,6 +663,73 @@ uint32_t bs_emitter_sanitize(const uint8_t *base, uint32_t queue) {
         if (kept != n) memcpy(entry + 0x1c, &kept, sizeof kept);
     }
     return dropped;
+}
+
+uint64_t bs_emitter_listed(const uint8_t *base, uint32_t queue) {
+    if (queue >= EMIT_QUEUES) return 0;
+    const uint8_t *used = base + EMIT_USED_OFFSET + queue * 0x18;
+    const uintptr_t index = word_at((uintptr_t)used + 8);
+    const uintptr_t entries = word_at((uintptr_t)base + EMIT_TYPES_OFFSET + queue * 0x18 + 8);
+    int32_t n_used;
+    memcpy(&n_used, used + 0x14, sizeof n_used);
+    if (!index || !entries || n_used < 0 || n_used > 32767) return 0;
+    uint64_t total = 0;
+    for (int32_t i = 0; i < n_used; i++) {
+        int16_t t;
+        memcpy(&t, (const void *)(index + 2u * (unsigned)i), sizeof t);
+        if (t < 0) continue;
+        int32_t n;
+        memcpy(&n, (const void *)(entries + 0x20u * (unsigned)t + 0x1c), sizeof n);
+        if (n > 0 && n <= 1 << 20) total += (uint64_t)n;
+    }
+    return total;
+}
+
+/* A frame counts if its particle pass ran; [0] main-loop frames, [1] pump. */
+static struct {
+    bool drew;
+    uint64_t queued, with, empty, frames[2], emitters[2];
+} F;
+
+/* What +0x2569d14 would draw: it skips an emitter without bit 0 of +0x68 or
+ * without an instance. */
+void bs_emitter_note(const uint8_t *base, uint32_t queue) {
+    if (queue >= EMIT_QUEUES) return;
+    F.drew = true;
+    const uint8_t *used = base + EMIT_USED_OFFSET + queue * 0x18;
+    const uintptr_t index = word_at((uintptr_t)used + 8);
+    const uintptr_t entries = word_at((uintptr_t)base + EMIT_TYPES_OFFSET + queue * 0x18 + 8);
+    int32_t n_used;
+    memcpy(&n_used, used + 0x14, sizeof n_used);
+    if (!index || !entries || n_used < 0 || n_used > 32767) return;
+    for (int32_t i = 0; i < n_used; i++) {
+        int16_t t;
+        memcpy(&t, (const void *)(index + 2u * (unsigned)i), sizeof t);
+        if (t < 0) continue;
+        const uintptr_t entry = entries + 0x20u * (unsigned)t;
+        const uintptr_t *list = (const uintptr_t *)word_at(entry + 0x10);
+        int32_t n;
+        memcpy(&n, (const void *)(entry + 0x1c), sizeof n);
+        if (!list || n <= 0 || n > 1 << 20) continue;
+        for (int32_t k = 0; k < n; k++)
+            F.queued += (*(const uint8_t *)(list[k] + 0x68) & 1) &&
+                        word_at(list[k] + EMIT_INSTANCE);
+    }
+}
+
+void bs_emitter_frame_end(bool pump) {
+    if (!F.drew) return;
+    if (F.queued) F.with++;
+    else F.empty++;
+    F.frames[pump]++;
+    F.emitters[pump] += F.queued;
+    F.queued = 0;
+    F.drew = false;
+}
+
+void bs_emitter_get_frames(bs_emitter_frames *out) {
+    *out = (bs_emitter_frames){ F.with, F.empty, F.frames[1], F.emitters[1], F.frames[0],
+                                F.emitters[0], deduped };
 }
 
 typedef void (*emit_draw_fn)(void *ctx, void *camera, uint64_t queue);
@@ -648,6 +742,7 @@ static void emit_draw(void *ctx, void *camera, uint64_t queue) {
         if (!E.dropped) say("emitter_guard: dropped %u dead queued emitter(s)", dropped);
         E.dropped += dropped;
     }
+    bs_emitter_note(E.base, (uint32_t)queue);
     emit_draw_orig(ctx, camera, queue);
 }
 
@@ -1308,7 +1403,7 @@ void bs_gl_counts(unsigned *requested, unsigned *installed) {
 
 bool bs_gl_wants_present(void) {
     return S.cursor || S.lod_live || S.mt || FX.cap || FX.trail_k || FX.half_live ||
-           bs_gl_times_present();
+           E.live || bs_gl_times_present();
 }
 bool bs_gl_wants_render(void) { return S.lod_live; }
 
@@ -1345,9 +1440,19 @@ void bs_gl_log_stats(const char *why) {
         say("trail_thin(%s) k=%u drawn=%llu thinned=%llu", why, FX.trail_k,
             (unsigned long long)FX.st.trails_drawn,
             (unsigned long long)FX.st.trails_thinned);
-    if (E.live)
-        say("emitter_guard(%s) draws=%llu dropped=%llu", why, (unsigned long long)E.frames,
-            (unsigned long long)E.dropped);
+    if (E.live) {
+        bs_emitter_frames f;
+        bs_emitter_get_frames(&f);
+        say("emitter_guard(%s) draws=%llu dropped=%llu deduped=%llu frames_with_particles=%llu "
+            "empty_render_frames=%llu pump_frames=%llu pump_emitters_avg=%.1f "
+            "main_frames=%llu main_emitters_avg=%.1f", why, (unsigned long long)E.frames,
+            (unsigned long long)E.dropped, (unsigned long long)f.deduped,
+            (unsigned long long)f.frames_with_particles,
+            (unsigned long long)f.empty_render_frames, (unsigned long long)f.pump_frames,
+            f.pump_frames ? (double)f.pump_emitters / (double)f.pump_frames : 0,
+            (unsigned long long)f.main_frames,
+            f.main_frames ? (double)f.main_emitters / (double)f.main_frames : 0);
+    }
     if (FX.half_live)
         say("half_rate_fx(%s) skipped_frames=%llu run_frames=%llu", why,
             (unsigned long long)FX.st.updates_skipped,
