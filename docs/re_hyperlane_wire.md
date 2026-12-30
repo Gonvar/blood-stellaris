@@ -88,7 +88,8 @@ struct bypass {
 };                                       /* vtable+0x10 = IsValid */
 
 struct country {
-    /* +0x008  */ uint32_t id;
+    /* +0x008  */ void *vtable2;            /* same in every country: never a key */
+    /* +0x020  */ uint32_t id;
     /* +0x1d0  */ uint8_t *usable_mask;  /* by bypass slot; size at +0x1dc */
     /* +0x3878 */ uint32_t *usable;      /* sorted bypass IDs */
     /* +0x3884 */ int32_t usable_count;

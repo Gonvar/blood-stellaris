@@ -33,7 +33,8 @@ usage: auto_bench.sh [--save TITLE] [--mode probe|active|turbo] [--hz N]
                      [--stutter-guard MS|--no-stutter-guard]
                      [--no-smooth-autosave] [--no-tick-type-ema]
                      [--wake-one-opt|--no-wake-one-opt]
-                     [--range-prefilter|--range-prefilter-shadow]
+                     [--range-prefilter|--no-range-prefilter]
+                     [--range-prefilter-shadow]
                      [--blood-hyperlane|--blood-hyperlane-shadow]
                      [--hyperlane-probe] [--prefetch-handles]
                      [--no-mesh-inst-anim]
@@ -78,6 +79,7 @@ while [ $# -gt 0 ]; do
         --mesh-instance|--no-mesh-instance|--no-target-memo|\
         --vblank-pace|--no-stutter-guard|--no-smooth-autosave|--no-tick-type-ema|\
         --wake-one-opt|--no-wake-one-opt|--range-prefilter|--range-prefilter-shadow|\
+        --no-range-prefilter|\
         --blood-hyperlane|--blood-hyperlane-shadow|--hyperlane-probe|--prefetch-handles|\
         --no-mesh-inst-anim)
             extra+=("$1") ;;

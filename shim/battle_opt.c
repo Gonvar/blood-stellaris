@@ -470,7 +470,7 @@ void bs_range_counts(bs_range_stats *o) {
 #define HYPER_MAX_NODES 32768u      /* the game indexes with int16 */
 #define HYPER_GRAPHS 4
 #define HYPER_ROWS 8
-#define HYPER_LOG_MAX 100
+#define HYPER_LOG_MAX 5
 
 #define SYS_LANES 0x648
 #define SYS_LANE_COUNT 0x654
@@ -481,6 +481,8 @@ void bs_range_counts(bs_range_stats *o) {
 #define BYP_LINKS 0x40
 #define BYP_LINK_COUNT 0x4c
 #define BYP_SYSTEM 0x78
+/* Not +0x08: that is CCountry's second vtable pointer, equal in every country. */
+#define COUNTRY_ID 0x20
 #define COUNTRY_USABLE 0x3878
 #define COUNTRY_USABLE_COUNT 0x3884
 #define COUNTRY_LOCK 0x38e8
@@ -593,11 +595,14 @@ static bool add_edge(edges *e, uint32_t u, uint32_t v) {
     return true;
 }
 
-/* The node of system `id`: its index, which the row is addressed by. */
-static bool node_of(const uint8_t *db, uint32_t id, uint32_t n, uint32_t *node) {
-    if (id >= n || !db_get(db, id)) return false;
-    *node = id;
-    return true;
+/*
+ * The edge u -> system `id`; the node is its index, which the row is addressed
+ * by. Like +0x310fe0, a low half with bit 15 set or past the last node is no
+ * edge. False: not understood.
+ */
+static bool add_hop(edges *e, const uint8_t *db, uint32_t u, uint32_t id, uint32_t n) {
+    if ((id & 0x8000) || (id & 0xffff) >= n) return true;
+    return id < n && db_get(db, id) && add_edge(e, u, id);
 }
 
 /* Every edge this country's search may take (the rule of +0x3117e4). */
@@ -616,9 +621,7 @@ static bool collect_edges(const uint8_t *country, const uint8_t *db, uint32_t n,
         if (lanes > 4096 || byps > 4096) return false;
         const uint8_t *lane = ptr_of(sys + SYS_LANES);
         for (uint32_t i = 0; i < lanes; i++) {
-            uint32_t v;
-            if (!node_of(db, u32_at(lane + (size_t)i * LANE_STRIDE + LANE_TO), n, &v) ||
-                !add_edge(e, u, v))
+            if (!add_hop(e, db, u, u32_at(lane + (size_t)i * LANE_STRIDE + LANE_TO), n))
                 return false;
         }
         const uint8_t *ids = ptr_of(sys + SYS_BYPASS_IDS);
@@ -633,9 +636,7 @@ static bool collect_edges(const uint8_t *country, const uint8_t *db, uint32_t n,
                 const uint32_t exit = u32_at(link + (size_t)k * 4);
                 const uint8_t *x = db_get(bdb, exit);
                 if (!x || !contains(usable, nusable, exit)) continue;
-                uint32_t v;
-                if (!node_of(db, u32_at(x + BYP_SYSTEM), n, &v) || !add_edge(e, u, v))
-                    return false;
+                if (!add_hop(e, db, u, u32_at(x + BYP_SYSTEM), n)) return false;
             }
         }
     }
@@ -673,8 +674,10 @@ out:
 }
 
 typedef struct {
-    struct { uint32_t country, n; uint64_t epoch, handle; bool used; } graph[HYPER_GRAPHS];
-    struct { uint32_t country, src, n, cap; uint64_t epoch; uint16_t *hops; } row[HYPER_ROWS];
+    struct { const uint8_t *country; uint32_t id, n; uint64_t epoch, handle; bool used; }
+        graph[HYPER_GRAPHS];
+    struct { const uint8_t *country; uint32_t id, src, n, cap; uint64_t epoch; uint16_t *hops; }
+        row[HYPER_ROWS];
     unsigned next_graph, next_row;
     int entered;                    /* 0 untried, 1 yes, -1 refused */
 } hyper_thread;
@@ -692,14 +695,15 @@ const uint16_t *bs_hyper_row(const uint8_t *country, uint32_t src, uint32_t *n_o
         return NULL;
     /* A row lives one tick at most, and dies when a country's cache is cleared. */
     const uint64_t epoch = tick << 32 | (uint32_t)LOAD(g_clear_epoch);
-    const uint32_t id = u32_at(country + 8);
+    const uint32_t id = u32_at(country + COUNTRY_ID);
     hyper_thread *t = t_hyper;
     if (!t) {
         t = t_hyper = calloc(1, sizeof *t);
         if (!t) return NULL;
     }
     for (int i = 0; i < HYPER_ROWS; i++)
-        if (t->row[i].epoch == epoch && t->row[i].country == id && t->row[i].src == src) {
+        if (t->row[i].epoch == epoch && t->row[i].country == country && t->row[i].id == id &&
+            t->row[i].src == src) {
             *n_out = t->row[i].n;
             return t->row[i].hops;
         }
@@ -708,7 +712,8 @@ const uint16_t *bs_hyper_row(const uint8_t *country, uint32_t src, uint32_t *n_o
 
     int g = 0;
     while (g < HYPER_GRAPHS &&
-           !(t->graph[g].used && t->graph[g].epoch == epoch && t->graph[g].country == id))
+           !(t->graph[g].used && t->graph[g].epoch == epoch && t->graph[g].country == country &&
+             t->graph[g].id == id))
         g++;
     if (g == HYPER_GRAPHS) {
         g = (int)(t->next_graph++ % HYPER_GRAPHS);
@@ -721,7 +726,8 @@ const uint16_t *bs_hyper_row(const uint8_t *country, uint32_t src, uint32_t *n_o
         if (n && !handle) blood_trap();
         /* A failure is remembered too: don't rebuild it for every miss. */
         t->graph[g].used = true;
-        t->graph[g].country = id;
+        t->graph[g].country = country;
+        t->graph[g].id = id;
         t->graph[g].epoch = epoch;
         t->graph[g].n = n;
         t->graph[g].handle = handle;
@@ -742,7 +748,8 @@ const uint16_t *bs_hyper_row(const uint8_t *country, uint32_t src, uint32_t *n_o
         return NULL;
     }
     COUNT(H.rows);
-    t->row[r].country = id;
+    t->row[r].country = country;
+    t->row[r].id = id;
     t->row[r].src = src;
     t->row[r].n = n;
     t->row[r].epoch = epoch;
@@ -842,11 +849,15 @@ bs_path_r bs_hyper_lookup(void *country_, void *from_, void *to_, int shard) {
         COUNT(H.blood_hits);
         COUNT(H.bad);
         if (bs_hyper_log && atomic_fetch_add(&g_hyper_logged, 1) < HYPER_LOG_MAX) {
-            char line[200];
+            char line[256];
             snprintf(line, sizeof line, "blood_hyperlane mismatch country=%u src=%u dst=%u "
-                     "vanilla=%u/%lld blood=%u/%lld", u32_at(country + 8), a, b,
+                     "vanilla=%u/%lld blood=%u/%lld shard=%d usable=%u tick=%llu clears=%llu "
+                     "country_ptr=%p",
+                     u32_at(country + COUNTRY_ID), a, b,
                      (unsigned)(uint16_t)r.hops, (long long)r.dist,
-                     (unsigned)(uint16_t)blood.hops, (long long)blood.dist);
+                     (unsigned)(uint16_t)blood.hops, (long long)blood.dist, shard,
+                     u32_at(country + COUNTRY_USABLE_COUNT), (unsigned long long)tick_now(),
+                     (unsigned long long)LOAD(g_clear_epoch), (void *)country);
             bs_hyper_log(line);
         }
     }

@@ -34,7 +34,8 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                                  [--stutter-guard MS|--no-stutter-guard]
                                  [--no-smooth-autosave] [--no-tick-type-ema]
                                  [--wake-one-opt|--no-wake-one-opt]
-                                 [--range-prefilter|--range-prefilter-shadow]
+                                 [--range-prefilter|--no-range-prefilter]
+                                 [--range-prefilter-shadow]
                                  [--blood-hyperlane|--blood-hyperlane-shadow]
                                  [--hyperlane-probe] [--prefetch-handles]
                                  [--no-mesh-inst-anim]
@@ -138,7 +139,9 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                    BS_SMOOTH_AUTOSAVE=0, BS_TICK_TYPE_EMA=0)
   --wake-one-opt / --no-wake-one-opt  lock-free wake of a spinning worker
                    (BS_WAKE_ONE_OPT; on with --worker-opt)
-  --range-prefilter  drop far-off weapon targets early (BS_RANGE_PREFILTER=1)
+  --range-prefilter  drop far-off weapon targets early (BS_RANGE_PREFILTER=1;
+                   on in --play60/--play60-max)
+  --no-range-prefilter  leave it off, also in the presets
   --range-prefilter-shadow  only compare it with the original (wins)
   --hyperlane-probe  count and time hop-count lookup misses
                    (BS_HYPERLANE_PROBE=1; changes nothing)
@@ -182,6 +185,7 @@ smooth="${BS_SMOOTH_AUTOSAVE:-}" typeema="${BS_TICK_TYPE_EMA:-}" wake="${BS_WAKE
 range="${BS_RANGE_PREFILTER:-0}" rshadow="${BS_RANGE_PREFILTER_SHADOW:-0}"
 hyper="${BS_BLOOD_HYPERLANE:-0}" hshadow="${BS_BLOOD_HYPERLANE_SHADOW:-0}"
 hprobe="${BS_HYPERLANE_PROBE:-0}" phandles="${BS_PREFETCH_HANDLES:-0}" instanim="${BS_MESH_INST_ANIM:-}"
+no_range=0
 threads="" no_orphan=0 keep_copy=0 no_cursor=0 no_msort=0 no_single=0 keep_sleep=0
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -241,6 +245,7 @@ while [ $# -gt 0 ]; do
         --wake-one-opt) wake=1 ;;
         --no-wake-one-opt) wake=0 ;;
         --range-prefilter) range=1 ;;
+        --no-range-prefilter) no_range=1 ;;
         --range-prefilter-shadow) rshadow=1 ;;
         --blood-hyperlane) hyper=1 ;;
         --blood-hyperlane-shadow) hshadow=1 ;;
@@ -266,7 +271,8 @@ while [ $# -gt 0 ]; do
                   msort="${BS_MESH_SORT:-1}" nosleep="${BS_NO_IDLE_SLEEP:-1}"
                   chunk="${BS_CHUNK_OPT:-1}" pmemo="${BS_COUNTRY_PAIR_MEMO:-1}"
                   dmemo="${BS_DAMAGE_MEMO:-1}" deadline="${BS_DEADLINE_CUT:-1}"
-                  tmemo="${BS_TARGET_MEMO:-1}" minst="${BS_MESH_INSTANCE:-1}" ;;
+                  tmemo="${BS_TARGET_MEMO:-1}" minst="${BS_MESH_INSTANCE:-1}"
+                  range="${BS_RANGE_PREFILTER:-1}" ;;
         --chunk-opt) chunk=1 ;;
         --no-chunk-opt) no_chunk=1 ;;
         --ship-chunk) [ $# -ge 2 ] || { usage >&2; exit 2; }; schunk="$2"; shift ;;
@@ -298,6 +304,7 @@ done
 [ "$no_deadline" = 0 ] || deadline=0
 [ "$no_tmemo" = 0 ] || tmemo=0
 [ "$no_minst" = 0 ] || minst=0
+[ "$no_range" = 0 ] || range=0
 pcap="${o_pcap:-$pcap}" tthin="${o_tthin:-$tthin}" share="${o_share:-$share}"
 [[ "$pcap" =~ ^[0-9]{1,6}$ ]] || { echo "--particle-cap must be a count (0 = off)" >&2; exit 2; }
 [[ "$tthin" =~ ^[0-9]{1,4}$ ]] || { echo "--trail-thin must be 0-1000" >&2; exit 2; }

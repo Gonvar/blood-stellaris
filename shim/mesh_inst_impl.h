@@ -151,9 +151,10 @@ static bs_mesh_rec inst_recs[BS_MESH_MAX_RECS], inst_rest[BS_MESH_MAX_RECS];
 static struct { uint64_t base; uint32_t count, rec; } inst_bases[INST_BASE_SLOTS];
 static uint32_t inst_base_of[BS_MESH_MAX_RECS];   /* slot + 1, 0 = no key */
 
-static uint32_t inst_base_add(uint64_t base, uint32_t rec) {
+/* `mask` + 1 slots are in use: a power of two, at least twice the records. */
+static uint32_t inst_base_add(uint64_t base, uint32_t rec, uint32_t mask) {
     for (uint32_t s = (uint32_t)(base >> 32);; s++) {
-        s &= INST_BASE_SLOTS - 1;
+        s &= mask;
         if (!inst_bases[s].count) {
             inst_bases[s].base = base;
             inst_bases[s].rec = rec;
@@ -168,7 +169,10 @@ static uint32_t inst_base_add(uint64_t base, uint32_t rec) {
 static uint32_t inst_split(const bs_mesh_rec *src, uint32_t n) {
     uint32_t groups = 0;
     memset(inst_slot, 0, sizeof inst_slot);
-    memset(inst_bases, 0, sizeof inst_bases);
+    /* Only as much of the table as n records need: all of it is 2 MB. */
+    uint32_t bases = 64;
+    while (bases < 2 * n && bases < INST_BASE_SLOTS) bases *= 2;
+    memset(inst_bases, 0, bases * sizeof *inst_bases);
     for (uint32_t i = 0; i < n; i++) {
         inst_key k;
         inst_gid[i] = 0;
@@ -186,7 +190,7 @@ static uint32_t inst_split(const bs_mesh_rec *src, uint32_t n) {
             M.s.b3_skip_other++;
             continue;
         }
-        inst_base_of[i] = inst_base_add(k.base, i) + 1;
+        inst_base_of[i] = inst_base_add(k.base, i, bases - 1) + 1;
         for (uint32_t s = (uint32_t)(k.hash >> 32);; s++) {
             s &= 2 * INST_MAX_GROUPS - 1;
             const uint32_t g = inst_slot[s];

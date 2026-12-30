@@ -772,7 +772,9 @@ static void test_hyperlane(void) {
     build_galaxy();
     static const uint32_t usable_a[3] = { 1, 2, 3 }, usable_b[1] = { 3 };
     for (int c = 0; c < 2; c++) {
-        put32(g_country[c].raw + 8, 100 + (uint32_t)c);
+        /* +0x08 is a vtable pointer in the game: the same for every country. */
+        put32(g_country[c].raw + 8, 0x08241c28u);
+        put32(g_country[c].raw + 0x20, 100 + (uint32_t)c);
         putptr(g_country[c].raw + 0x3878, c ? usable_b : usable_a);
         put32(g_country[c].raw + 0x3884, c ? 1 : 3);
         for (int s = 0; s < 3; s++) {
