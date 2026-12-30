@@ -54,11 +54,12 @@ usage: auto_bench.sh [--save TITLE] [--mode probe|active|turbo] [--hz N]
                    (fewer effects and turrets)
   --no-mesh-instance  turn instancing off, also in the presets
   --no-blood-hyperlane, --no-gui-batch, --no-gfx-scan-tick, --no-locator-memo,
-  --no-entity-ensure-tick  on in the presets (A/B); --no-ship-half-rate and
-                   --no-half-rate-fx likewise for --play60-max
-  --mtl-profile    Metal profiler; --tex-rotate, --glyph-pbo, --skin-blend and
-                   --no-backbuffer-msaa are on in the presets (--no-tex-rotate,
-                   --no-glyph-pbo, --no-skin-blend, --keep-backbuffer-msaa: A/B)
+  --no-entity-ensure-tick  on in the presets (A/B); --no-ship-half-rate likewise
+                   for --play60-max
+  --mtl-profile    Metal profiler; --glyph-pbo, --skin-blend and
+                   --no-backbuffer-msaa are on in the presets (--no-glyph-pbo,
+                   --no-skin-blend, --keep-backbuffer-msaa: A/B)
+  --tex-rotate, --half-rate-fx  opt-in, off in every preset (light flicker)
   --save PATH      save to load, relative to the user dir (.sav optional)
   --mode M         probe (vanilla behaviour, default) | active | turbo
   --hz N           mid-tick render rate (launcher default if omitted)

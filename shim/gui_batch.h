@@ -68,7 +68,20 @@ void *bs_gui_vb_create(void *ctx, const void *data, uint32_t count, uint32_t str
 void bs_gui_vb_destroy(void *vb);
 
 enum { BS_GUI_OFF, BS_GUI_BATCH, BS_GUI_RECORD_ONLY };
-enum { BS_GUI_SPRITE, BS_GUI_TEXT, BS_GUI_BAR, BS_GUI_FLAG, BS_GUI_KINDS };
+/* The first four are also the vertex/constant classes of the others. */
+enum {
+    BS_GUI_SPRITE,          /* buttonstate Up */
+    BS_GUI_TEXT,            /* text */
+    BS_GUI_BAR,             /* progress_startend Texture */
+    BS_GUI_FLAG,            /* flag_sprite Up */
+    BS_GUI_SPRITE_GREY,     /* buttonstate Disable */
+    BS_GUI_ONLY_UP,         /* buttonstate_onlydisable Up */
+    BS_GUI_ONLY_GREY,       /* buttonstate_onlydisable Disable */
+    BS_GUI_TARGET,          /* buttonstate_rendertarget Up */
+    BS_GUI_BUTTON_TEXT,     /* buttonstate TextUp.. and TextDisable */
+    BS_GUI_PROGRESS,        /* progress Texture */
+    BS_GUI_KINDS
+};
 
 /* `base` stands in for the game image (device table, shared text VB global).
  * Calls returning into [internal_lo, internal_hi) count as the GL backend's. */

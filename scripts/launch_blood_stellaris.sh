@@ -87,20 +87,21 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                    --chunk-opt --target-memo --country-pair-memo --damage-memo
                    --deadline-cut --mesh-instance and BS_GL_ORPHAN_ALL=1
                    and BS_EMITTER_GUARD=1 (drop dead emitters before drawing)
-                   --tex-rotate --glyph-pbo --no-backbuffer-msaa --skin-blend
+                   --glyph-pbo --no-backbuffer-msaa --skin-blend
                    --blood-hyperlane --gui-batch --gfx-scan-tick --locator-memo
                    --entity-ensure-tick
                    A BS_* variable set to 0 still wins, e.g. BS_GL_ORPHAN=0
   --play60-max     3,200-ship mega-battle preset, 100% ship hulls visible:
               --play60 --mesh-lod --mesh-lod-max-r 1.35 --mesh-batch
               --particle-cap 120 --trail-thin 4 --sim-share 0.30
-              --ship-half-rate --half-rate-fx
+              --ship-half-rate
               (most FPS in big battles; fewer effects and turrets)
   --particle-cap N after N particle batches in a frame, add no more emitters
                    (0 = off; BS_PARTICLE_CAP)
   --trail-thin K   with over 100 trails, draw 1 in K (0 = off; BS_TRAIL_THIN)
   --half-rate-fx   over 16 ms per frame, simulate particles every other frame
-                   with the full time step (BS_HALF_RATE_FX=1; on in --play60-max)
+                   with the full time step (BS_HALF_RATE_FX=1; opt-in: particles
+                   and star lights flicker)
   --mesh-batch     draw rigid groups sub-mesh first (BS_MESH_BATCH=1)
   --mesh-instance  draw identical rigid ships instanced (BS_MESH_INSTANCE=1;
               on in --play60; BS_DUMP_SHADERS=dir saves the shaders)
@@ -178,13 +179,14 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
   --no-blood-hyperlane / --no-gui-batch / --no-gfx-scan-tick /
   --no-locator-memo / --no-entity-ensure-tick / --no-ship-half-rate /
   --no-half-rate-fx
-                   leave that patch out, also from the presets
+                   leave that patch out, also from the presets and the environment
   --prefetch-handles  also prefetch in the ship, fleet and ship-list loops
                    (BS_PREFETCH_HANDLES=1; needs --prefetch)
   --no-mesh-inst-anim  leave animated ships out of instancing
                    (BS_MESH_INST_ANIM=0)
   --mtl-profile    log Metal commits, render passes and GPU time (BS_MTL_PROFILE=1)
-  --tex-rotate     rotate the light textures (BS_TEX_ROTATE=1; on in --play60*)
+  --tex-rotate     rotate the light textures (BS_TEX_ROTATE=1; opt-in: no measured
+                   gain and may flicker lights)
   --glyph-pbo      upload glyphs through a buffer (BS_GLYPH_PBO=1; on in --play60*)
   --no-backbuffer-msaa  no MSAA on the window back buffer, which only gets the
               composite and the GUI (BS_BACKBUFFER_MSAA=0; on in --play60*)
@@ -330,7 +332,7 @@ while [ $# -gt 0 ]; do
                       share="${BS_SIM_SHARE_MIN:-0.30}"
                       # Turrets are r 0.81-1.15, the smallest ship hull 1.66.
                       lodmaxr="${lodmaxr:-1.35}"
-                      shiphalf="${BS_SHIP_HALF_RATE:-1}" halffx="${BS_HALF_RATE_FX:-1}"
+                      shiphalf="${BS_SHIP_HALF_RATE:-1}"
                   fi
                   mode=active turbo=0 hz=60 target=60
                   eguard="${BS_EMITTER_GUARD:-1}"
@@ -345,7 +347,7 @@ while [ $# -gt 0 ]; do
                   dmemo="${BS_DAMAGE_MEMO:-1}" deadline="${BS_DEADLINE_CUT:-1}"
                   tmemo="${BS_TARGET_MEMO:-1}" minst="${BS_MESH_INSTANCE:-1}"
                   range="${BS_RANGE_PREFILTER:-1}"
-                  texrot="${BS_TEX_ROTATE:-1}" glyph="${BS_GLYPH_PBO:-1}"
+                  texrot="${BS_TEX_ROTATE:-0}" glyph="${BS_GLYPH_PBO:-1}"
                   bbmsaa="${BS_BACKBUFFER_MSAA:-0}" skinblend="${BS_SKIN_BLEND:-1}"
                   hyper="${BS_BLOOD_HYPERLANE:-1}" guib="${BS_GUI_BATCH:-1}"
                   gscan="${BS_GFX_SCAN_TICK:-1}" lmemo="${BS_LOCATOR_MEMO:-1}"

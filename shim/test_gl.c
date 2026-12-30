@@ -602,7 +602,7 @@ __attribute__((noinline)) static void engine_reset(void *ctx) {
 #define M4(n) "mat4(" n "[0], " n "[1], " n "[2], " n "[3])"
 
 /* %s: helper functions, then the glsl_main body. */
-static const char *const TEMPLATE[BS_GUI_KINDS][2] = {
+static const char *const TEMPLATE[4][2] = {
     [BS_GUI_SPRITE] = {
         PRE "uniform vec4 UNIFORM0[7];\n#define WorldViewProjectionMatrix " M4("UNIFORM0") "\n"
         "#define Offset UNIFORM0[5].xy\n"
@@ -671,7 +671,7 @@ static const char *const TEMPLATE[BS_GUI_KINDS][2] = {
         " gl_FragColor = glsl_main(VS_OUTPUT(vec4(0.0), V0, V1)); }\n" },
 };
 
-static const char *const OWN_BODY[BS_GUI_KINDS][2] = {
+static const char *const OWN_BODY[4][2] = {
     [BS_GUI_SPRITE] = {
         "{ VS_OUTPUT o; o.vPosition = mul(WorldViewProjectionMatrix, float4(v.vPosition, 1.0));"
         " o.vTexCoord = v.vTexCoord + Offset; return o; }",
@@ -748,6 +748,44 @@ static char *main_body(const char *file, const char *name) {
     return NULL;
 }
 
+/* The class (template and vertex layout) of each variant. */
+static const int CLASS[BS_GUI_KINDS] = {
+    BS_GUI_SPRITE, BS_GUI_TEXT, BS_GUI_BAR, BS_GUI_FLAG, BS_GUI_SPRITE,
+    BS_GUI_SPRITE, BS_GUI_SPRITE, BS_GUI_SPRITE, BS_GUI_TEXT, BS_GUI_BAR,
+};
+
+/* utils.fxh's GreyOutLuminosity and its constants from constants.fxh. */
+static char *grey_helper(const char *utils, const char *constants) {
+    const char *fn = utils ? strstr(utils, "float3 GreyOutLuminosity") : NULL;
+    const char *end = fn ? strchr(fn, '{') : NULL;
+    for (int depth = 0; end && *end; end++) {
+        if (*end == '{') depth++;
+        else if (*end == '}' && !--depth) break;
+    }
+    if (!end || !*end || !constants) return NULL;
+    char *out = calloc(1, 4096);
+    static const char *const names[3] = { "GREY_OUT_VECTOR", "GREY_OUT_GREYNESS",
+                                          "GREY_OUT_BRIGHTNESS" };
+    size_t at = 0;
+    for (int i = 0; i < 3; i++) {
+        char key[64];
+        snprintf(key, sizeof key, " %s", names[i]);
+        const char *hit = strstr(constants, key);
+        while (hit && hit > constants && hit[-1] != '\n') hit--;
+        const char *semi = hit ? strchr(hit, ';') : NULL;
+        if (!semi || strncmp(hit, "static ", 7)) return free(out), NULL;
+        at += (size_t)snprintf(out + at, 4096 - at, "%.*s\n", (int)(semi + 1 - hit - 7), hit + 7);
+    }
+    snprintf(out + at, 4096 - at, "%.*s\n", (int)(end + 1 - fn), fn);
+    return out;
+}
+
+static char *join(const char *a, const char *b) {
+    char *s = NULL;
+    if (a && b) asprintf(&s, "%s\n%s", a, b);
+    return s;
+}
+
 static bool load_game(game_bodies *g) {
     char fallback[1024];
     const char *dir = getenv("STELLARIS_DIR");
@@ -759,24 +797,43 @@ static bool load_game(game_bodies *g) {
     }
     char *button = slurp(dir, "buttonstate.shader"), *text = slurp(dir, "text.shader"),
          *lib = slurp(dir, "text.fxh"), *bar = slurp(dir, "progress_startend.shader"),
-         *flag = slurp(dir, "flag_sprite.shader");
+         *flag = slurp(dir, "flag_sprite.shader"),
+         *only = slurp(dir, "buttonstate_onlydisable.shader"),
+         *target = slurp(dir, "buttonstate_rendertarget.shader"),
+         *progress = slurp(dir, "progress.shader"), *utils = slurp(dir, "utils.fxh"),
+         *constants = slurp(dir, "constants.fxh");
     memset(g, 0, sizeof *g);
-    g->body[BS_GUI_SPRITE][0] = main_body(button, "VertexShader");
-    g->body[BS_GUI_SPRITE][1] = main_body(button, "PixelShaderUp");
-    g->body[BS_GUI_TEXT][0] = main_body(text, "VertexShaderText");
-    g->body[BS_GUI_TEXT][1] = main_body(text, "PixelShaderText");
-    g->helpers[BS_GUI_TEXT][0] = block_with(lib, "DefaultTextVertexShader");
-    g->helpers[BS_GUI_TEXT][1] = block_with(lib, "DefaultTextPixelShader");
-    g->body[BS_GUI_BAR][0] = main_body(bar, "VertexShader");
-    g->body[BS_GUI_BAR][1] = main_body(bar, "PixelTexture");
-    g->body[BS_GUI_FLAG][0] = main_body(flag, "VertexShader");
-    g->body[BS_GUI_FLAG][1] = main_body(flag, "PixelShaderUp");
+    static const struct { int kind; int vs_file, fs_file; const char *vs, *fs; } from[] = {
+        { BS_GUI_SPRITE, 0, 0, "VertexShader", "PixelShaderUp" },
+        { BS_GUI_TEXT, 1, 1, "VertexShaderText", "PixelShaderText" },
+        { BS_GUI_BAR, 2, 2, "VertexShader", "PixelTexture" },
+        { BS_GUI_FLAG, 3, 3, "VertexShader", "PixelShaderUp" },
+        { BS_GUI_SPRITE_GREY, 0, 0, "VertexShader", "PixelShaderDisable" },
+        { BS_GUI_ONLY_UP, 4, 4, "VertexShader", "PixelShaderUp" },
+        { BS_GUI_ONLY_GREY, 4, 4, "VertexShader", "PixelShaderDisable" },
+        { BS_GUI_TARGET, 5, 5, "VertexShader", "PixelShader" },
+        { BS_GUI_BUTTON_TEXT, 0, 0, "VertexShaderText", "PixelShaderText" },
+        { BS_GUI_PROGRESS, 6, 6, "VertexShader", "PixelTexture" },
+    };
+    const char *const files[] = { button, text, bar, flag, only, target, progress };
+    for (unsigned i = 0; i < sizeof from / sizeof *from; i++) {
+        g->body[from[i].kind][0] = main_body(files[from[i].vs_file], from[i].vs);
+        g->body[from[i].kind][1] = main_body(files[from[i].fs_file], from[i].fs);
+    }
+    char *grey = grey_helper(utils, constants);
+    char *text_vs = block_with(lib, "DefaultTextVertexShader"),
+         *text_fs = block_with(lib, "DefaultTextPixelShader");
+    g->helpers[BS_GUI_TEXT][0] = text_vs;
+    g->helpers[BS_GUI_TEXT][1] = text_fs;
+    g->helpers[BS_GUI_BUTTON_TEXT][0] = text_vs;
+    g->helpers[BS_GUI_BUTTON_TEXT][1] =
+        join("uniform sampler2D MapTexture;", join(grey, text_fs));
+    g->helpers[BS_GUI_SPRITE_GREY][1] = grey;
+    g->helpers[BS_GUI_ONLY_GREY][1] = grey;
     g->helpers[BS_GUI_FLAG][1] = block_with(flag, "GetFlagColor( float2 vUV )");
-    free(button), free(text), free(lib), free(bar), free(flag);
     for (int k = 0; k < BS_GUI_KINDS; k++)
         if (!g->body[k][0] || !g->body[k][1]) return false;
-    return g->helpers[BS_GUI_TEXT][0] && g->helpers[BS_GUI_TEXT][1] &&
-           g->helpers[BS_GUI_FLAG][1];
+    return text_vs && text_fs && grey && g->helpers[BS_GUI_FLAG][1];
 }
 
 static GLuint gui_shader(GLenum type, const char *src) {
@@ -795,7 +852,7 @@ static GLuint gui_shader(GLenum type, const char *src) {
 }
 
 static void gui_program(gprog *p, int kind, const char *vs_src, const char *fs_src) {
-    static uint8_t attrs[16][3 * 0x28];
+    static uint8_t attrs[64][3 * 0x28];
     static unsigned next;
     *p = (gprog){ .name = glCreateProgram(), .attrs = attrs[next++] };
     const GLuint vs = gui_shader(GL_VERTEX_SHADER, vs_src),
@@ -810,7 +867,7 @@ static void gui_program(gprog *p, int kind, const char *vs_src, const char *fs_s
     GLint ok = 0;
     glGetProgramiv(p->name, GL_LINK_STATUS, &ok);
     CHECK(ok);
-    p->nattrs = kind == BS_GUI_TEXT ? 3 : 2;
+    p->nattrs = CLASS[kind] == BS_GUI_TEXT ? 3 : 2;
     for (uint32_t i = 0; i < p->nattrs; i++) {
         uint8_t *a = p->attrs + 0x28 * i;
         const char name[3] = { 'a', (char)('0' + i), 0 };
@@ -858,7 +915,7 @@ typedef struct { float p[3], t[2]; } sprite_vertex;
 typedef struct { float p[3], t[2]; uint8_t c[4]; } text_vertex;
 
 static struct {
-    gprog prog[BS_GUI_KINDS], unknown, other_text;
+    gprog prog[4], unknown, other_text;
     gtex tile, icon, strip, font, inline_icon, bar, empty, frame, mask, symbol[3], back[3],
         many[20];
     bs_vb *tile_vb, *icon_vb, *strip_vb, *bar_vb, *flag_vb, *count_vb, *text_vb, *dyn_vb;
@@ -906,9 +963,10 @@ static void set_tex(gtex *t, const gsampler *s) {
     T(void (*)(void *, uint32_t, gtex **, uint32_t, uint32_t, const gsampler **), 0xbe8)
         (CTX, 1, &t, 1, 0, &s);
 }
-static void constants_of(gcb *cb, const float *data, int vec4s, uint32_t slot) {
-    cb->floats = (uint32_t)vec4s * 4;
-    T(void (*)(void *, gcb *, const float *, int), 0xb50)(CTX, cb, data, vec4s * 4);
+/* `floats` is the struct size, as the engine makes its buffers. */
+static void constants_of(gcb *cb, const float *data, int floats, uint32_t slot) {
+    cb->floats = (uint32_t)floats;
+    T(void (*)(void *, gcb *, const float *, int), 0xb50)(CTX, cb, data, floats);
     T(void (*)(void *, gcb *, uint32_t, uint32_t), 0xb48)(CTX, cb, 2, slot);
 }
 static void topology(uint32_t mode) { T(void (*)(void *, uint32_t), 0xa58)(CTX, mode); }
@@ -938,7 +996,7 @@ static void sprite_constants(float x, float y, float alpha, float off_x) {
     for (int k = 16; k < 28; k++) SC.data0[k] = 0;
     SC.data0[16] = 0.9f, SC.data0[17] = 0.8f, SC.data0[18] = 1, SC.data0[19] = alpha;
     SC.data0[20] = off_x;
-    constants_of(&SC.cb0, SC.data0, 7, 0);
+    constants_of(&SC.cb0, SC.data0, 26, 0);
 }
 
 static void sprite(bs_vb *vb, gtex *t, const gsampler *s, float x, float y, float alpha,
@@ -958,10 +1016,11 @@ static void bar(float x, float y, float state) {
     set_tex(&SC.bar, &smp_near);
     set_tex(&SC.empty, &smp_near1);
     matrix(SC.data0, x, y, 1, 1);
-    for (int k = 16; k < 28; k++) SC.data0[k] = k < 24 ? 1 : 0;
+    for (int k = 16; k < 24; k++) SC.data0[k] = 1;
     SC.data0[17] = 0.7f;
+    SC.data0[20] = 0.4f, SC.data0[22] = 0.8f, SC.data0[23] = 0.6f;  /* second colour */
     SC.data0[24] = state;
-    constants_of(&SC.cb0, SC.data0, 7, 0);
+    constants_of(&SC.cb0, SC.data0, 25, 0);
     set_blend(&blend_normal);
     topology(GL_TRIANGLE_STRIP);
     draw(4);
@@ -986,7 +1045,7 @@ static void flag(float x, float y, int design) {
     c[48] = c[49] = 28 / 30.f;
     c[50] = c[51] = 1 / 30.f;                               /* mask */
     c[52] = c[53] = 28 / 30.f;
-    constants_of(&SC.cb0, SC.data0, 14, 0);
+    constants_of(&SC.cb0, SC.data0, 54, 0);
     set_blend(&blend_normal);
     topology(GL_TRIANGLE_STRIP);
     draw(4);
@@ -1006,9 +1065,9 @@ static void glyph_quad(text_vertex *q, float x, float w, float h, float u, float
 static void text_constants(float x, float y, float add) {
     matrix(SC.data1, x, y, 1, 1);
     SC.data1[16] = 1, SC.data1[17] = 0.9f, SC.data1[18] = 0.95f, SC.data1[19] = 1;
-    constants_of(&SC.cb1, SC.data1, 5, 1);
+    constants_of(&SC.cb1, SC.data1, 20, 1);
     const float color_add[4] = { add, add, add, 0 };
-    constants_of(&SC.cb0, color_add, 1, 0);
+    constants_of(&SC.cb0, color_add, 4, 0);
 }
 
 /* As the engine's text path: upload, then draw from the start of the buffer. */
@@ -1153,6 +1212,161 @@ static void compare(const char *what, const uint8_t *a, const uint8_t *b) {
     CHECK(worst <= 1 && drawn > GUI_W * GUI_H / 8);
 }
 
+/* ---- one shader variant at a time ---- */
+
+/* A variant's program, optionally with a define as the engine adds them. */
+static void variant_program(gprog *p, const game_bodies *game, int kind, const char *define) {
+    static char src[2][32768];
+    for (int s = 0; s < 2; s++) {
+        const char *helpers = game->helpers[kind][s] ? game->helpers[kind][s] : "";
+        snprintf(src[s], sizeof src[s], TEMPLATE[CLASS[kind]][s], helpers, game->body[kind][s]);
+        if (!define) continue;
+        const size_t at = strlen("#version 120\n"), n = strlen(define);
+        memmove(src[s] + at + n, src[s] + at, strlen(src[s] + at) + 1);
+        memcpy(src[s] + at, define, n);
+    }
+    gui_program(p, kind, src[0], src[1]);
+}
+
+enum { CASE_W = 6, CASE_H = 5, CASE_DRAWS = CASE_W * CASE_H };
+
+static void case_draw(gprog *p, int kind, int i, int floats) {
+    const float x = (float)(8 + (i % CASE_W) * 84), y = (float)(6 + (i / CASE_W) * 94);
+    const int cls = CLASS[kind];
+    use(p);
+    if (cls == BS_GUI_SPRITE) {
+        set_vb(SC.icon_vb);
+        set_tex(&SC.icon, &smp_linear);
+        matrix(SC.data0, x, y, 2.7f, 2.9f);
+        for (int k = 16; k < 28; k++) SC.data0[k] = 0;
+        SC.data0[16] = 0.55f + 0.015f * (float)i, SC.data0[17] = 0.9f, SC.data0[18] = 0.4f;
+        SC.data0[19] = 0.5f + 0.0166f * (float)i;
+        SC.data0[20] = (float)(i % 4) / 9, SC.data0[21] = (float)(i % 3) / 7;
+        constants_of(&SC.cb0, SC.data0, floats ? floats : 26, 0);
+        topology(GL_TRIANGLE_STRIP);
+        set_blend(&blend_normal);
+        draw(4);
+    } else if (cls == BS_GUI_TEXT) {
+        text_vertex q[8 * 6];
+        for (int c = 0; c < 8; c++)
+            glyph_quad(q + 6 * c, (float)(c * 9), 8, 12, (float)((i + c) % 14) / 16,
+                       (float)((i * 3 + c) % 14) / 16);
+        upload(SC.text_vb, q, 48);
+        set_vb(SC.text_vb);
+        set_tex(&SC.font, &smp_wrap);
+        matrix(SC.data1, x, y, 1.1f, 6);
+        SC.data1[16] = 0.8f, SC.data1[17] = 1, SC.data1[18] = 0.55f, SC.data1[19] = 0.9f;
+        constants_of(&SC.cb1, SC.data1, floats ? floats : 20, 1);
+        const float e = i % 2 ? 0.3f : 0, color_add[4] = { e, e, e, 0 };
+        constants_of(&SC.cb0, color_add, 4, 0);
+        topology(GL_TRIANGLES);
+        set_blend(&blend_text);
+        draw(48);
+    } else if (cls == BS_GUI_BAR) {
+        set_vb(SC.bar_vb);
+        set_tex(&SC.bar, &smp_near);
+        set_tex(&SC.icon, &smp_near1);
+        matrix(SC.data0, x, y, 1, 20);
+        for (int k = 16; k < 28; k++) SC.data0[k] = 0;
+        SC.data0[16] = 0.9f, SC.data0[17] = 0.5f, SC.data0[18] = 1, SC.data0[19] = 0.95f;
+        SC.data0[20] = 0.3f, SC.data0[21] = 0.9f, SC.data0[22] = 0.04f * (float)(i % 25);
+        SC.data0[23] = 0.4f + 0.02f * (float)i;                     /* second colour */
+        SC.data0[24] = (float)i / (CASE_DRAWS - 1);
+        constants_of(&SC.cb0, SC.data0, floats ? floats : 25, 0);
+        topology(GL_TRIANGLE_STRIP);
+        set_blend(&blend_normal);
+        draw(4);
+    } else {
+        set_vb(SC.flag_vb);
+        const int design = i % 3;
+        gtex *t[4] = { &SC.frame, &SC.mask, &SC.symbol[design], &SC.back[design] };
+        const gsampler *s[4] = { &smp_flag[0], &smp_flag[1], &smp_flag[2], &smp_flag[3] };
+        T(void (*)(void *, uint32_t, gtex **, uint32_t, uint32_t, const gsampler **), 0xbe8)
+            (CTX, 4, t, 1, 0, s);
+        float *c = SC.data0;
+        matrix(c, x, y, 2.5f, 2.7f);
+        memset(c + 16, 0, 48 * sizeof *c);
+        c[16] = c[17] = 1, c[18] = 0.8f, c[19] = 0.95f;
+        c[26] = c[27] = 5 / 30.f;
+        for (int k = 28; k < 40; k++)
+            c[k] = (k & 3) == 3 ? 1 : 0.15f * (float)((k + design * 3) % 7);
+        c[44] = c[45] = 20 / 30.f;
+        c[46] = c[47] = 1 / 30.f;
+        c[48] = c[49] = 28 / 30.f;
+        c[50] = c[51] = 1 / 30.f;
+        c[52] = c[53] = 28 / 30.f;
+        constants_of(&SC.cb0, c, floats ? floats : 54, 0);
+        topology(GL_TRIANGLE_STRIP);
+        set_blend(&blend_normal);
+        draw(4);
+    }
+}
+
+/* Engine against batch for one variant. `floats` shrinks its constants;
+ * `rejected` says the batcher must hand every draw back. */
+static void variant_case(const char *name, const game_bodies *game, int kind, const char *define,
+                         int floats, bool rejected, uint8_t *a, uint8_t *b) {
+    gprog p;
+    variant_program(&p, game, kind, define);
+    bs_gui_stats before = { 0 }, after = { 0 };
+    for (int bracket = 0; bracket < 2; bracket++) {
+        uint8_t *pixels = bracket ? b : a;
+        SC.draws = 0;
+        memset(gS + 0x70, 0, 8);
+        memset(gS + 0x128, 0, 32);
+        glUseProgram(0);
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(0.1f, 0.2f, 0.3f, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        set_depth(&depth_off);
+        set_raster(&raster_gui);
+        set_blend(&blend_normal);
+        bs_gui_batch_get_stats(&before);
+        if (bracket) bs_gui_batch_begin(NULL);
+        for (int i = 0; i < CASE_DRAWS; i++) case_draw(&p, kind, i, floats);
+        if (bracket) bs_gui_batch_end();
+        bs_gui_batch_get_stats(&after);
+        glReadPixels(0, 0, GUI_W, GUI_H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    }
+    compare(name, a, b);
+    const uint64_t back = after.unsupported - before.unsupported;
+    CHECK(after.draws_in - before.draws_in == CASE_DRAWS);
+    CHECK(back == (rejected ? CASE_DRAWS : 0));
+    CHECK(after.would_batch - before.would_batch == (rejected ? 0 : CASE_DRAWS));
+    CHECK(after.gl_errors == 0 && glGetError() == GL_NO_ERROR);
+    printf("gui_batch %s: %llu of %d draws left to the engine, %llu batches\n", name,
+           (unsigned long long)back, CASE_DRAWS,
+           (unsigned long long)(after.batches - before.batches));
+}
+
+static void gui_variant_cases(const game_bodies *game, uint8_t *a, uint8_t *b) {
+    bs_gui_batch_test_setup(fake, engine_bind_tex, (uintptr_t)engine_reset,
+                            (uintptr_t)engine_reset + 128, BS_GUI_BATCH);
+    SC.text_vb = T(bs_gui_vbnew_fn, 0xae8)(CTX, NULL, 8 * 6, 24);
+    memcpy(fake + 0x3602050, &SC.text_vb, sizeof SC.text_vb);
+#define CASE(name, kind, define, floats, rejected) \
+    variant_case(name, game, kind, define, floats, rejected, a, b)
+    CASE("sprite (26 floats)", BS_GUI_SPRITE, NULL, 0, false);
+    CASE("button disabled", BS_GUI_SPRITE_GREY, NULL, 0, false);
+    CASE("onlydisable up", BS_GUI_ONLY_UP, NULL, 0, false);
+    CASE("onlydisable disabled", BS_GUI_ONLY_GREY, NULL, 0, false);
+    CASE("rendertarget", BS_GUI_TARGET, NULL, 0, false);
+    CASE("rendertarget, PDX_OPENGL", BS_GUI_TARGET, "#define PDX_OPENGL\n", 0, false);
+    CASE("button text", BS_GUI_BUTTON_TEXT, NULL, 0, false);
+    CASE("button text, DISABLED", BS_GUI_BUTTON_TEXT, "#define DISABLED\n", 0, false);
+    CASE("progress_startend (25 floats)", BS_GUI_BAR, NULL, 0, false);
+    CASE("progress (25 floats)", BS_GUI_PROGRESS, NULL, 0, false);
+    CASE("flag (54 floats)", BS_GUI_FLAG, NULL, 0, false);
+    CASE("flag, unused MASKING", BS_GUI_FLAG, "#define MASKING\n", 0, false);
+    /* The templates have no masking varying: undef keeps the code compiling
+     * while the source still tests the name. */
+    CASE("button, MASKING tested", BS_GUI_SPRITE_GREY, "#define MASKING\n#undef MASKING\n", 0,
+         true);
+    CASE("progress, short constants", BS_GUI_PROGRESS, NULL, 24, true);
+#undef CASE
+    T(bs_gui_vbdel_fn, 0xaf0)(SC.text_vb);
+}
+
 static void gui_log(const char *line) { printf("  %s\n", line); }
 
 static void gui_setup(void) {
@@ -1235,7 +1449,7 @@ static void gui_variant(const char *name, const game_bodies *game, uint8_t *a, u
     bs_gui_batch_test_setup(fake, engine_bind_tex, (uintptr_t)engine_reset,
                             (uintptr_t)engine_reset + 128, BS_GUI_BATCH);
     static char src[2][16384];
-    for (int k = 0; k < BS_GUI_KINDS; k++) {
+    for (int k = 0; k < 4; k++) {
         for (int s = 0; s < 2; s++) {
             const char *helpers = game && game->helpers[k][s] ? game->helpers[k][s] : "";
             snprintf(src[s], sizeof src[s], TEMPLATE[k][s], helpers,
@@ -1301,7 +1515,7 @@ static void gui_variant(const char *name, const game_bodies *game, uint8_t *a, u
     bs_gui_batch_test_setup(fake, engine_bind_tex, (uintptr_t)engine_reset,
                             (uintptr_t)engine_reset + 128, BS_GUI_RECORD_ONLY);
     if (!game)
-        for (int k = 0; k < BS_GUI_KINDS; k++) {
+        for (int k = 0; k < 4; k++) {
             /* test_setup restores the game's hashes. */
             GLuint ids[2];
             GLsizei n = 0;
@@ -1351,8 +1565,10 @@ static void test_gui_batch(void) {
     uint8_t *a = malloc(GUI_W * GUI_H * 4), *b = malloc(GUI_W * GUI_H * 4);
     gui_variant("own shaders", NULL, a, b);
     game_bodies game;
-    if (load_game(&game)) gui_variant("game shaders", &game, a, b);
-    else printf("gui_batch: Stellaris gfx/FX not found, game shader bodies not checked\n");
+    if (load_game(&game)) {
+        gui_variant("game shaders", &game, a, b);
+        gui_variant_cases(&game, a, b);
+    } else printf("gui_batch: Stellaris gfx/FX not found, game shader bodies not checked\n");
     bs_gui_batch_test_setup(fake, engine_bind_tex, 0, 0, BS_GUI_OFF);
     bs_gl_vbup_config(NULL, false, false, false);
     free(a);

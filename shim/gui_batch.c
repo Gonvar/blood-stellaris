@@ -75,6 +75,7 @@
 #define UNITS 16
 #define FLAGS 9
 #define FLAG_FLOATS 32
+#define FLAG_CB 54                  /* floats of flag_sprite's constants */
 #define RING 4
 #define MAX_INPUT 8192              /* vertices of one draw */
 #define BATCH_VERTS 65536
@@ -166,12 +167,15 @@ typedef struct {
     const uint8_t *prog;
     uint32_t name, vs, fs;
     uint64_t frame;
-    int kind;                       /* -1 = not ours */
+    int kind;                       /* variant, -1 = not ours */
+    uint8_t cls, mode;              /* vertex/constant class, M.x in the uber shader */
+    bool flip;                      /* uv.y = 1 - uv.y */
     int pos, uv, colour;            /* byte offsets in the vertex */
     bool bgra;
 } pinfo;
 
-typedef struct { float p[4], t[4], k[4], m[4]; } vert;
+typedef struct { float p[4], t[4], k[4], m[4], n[4]; } vert;
+#define ATTRS 5
 
 typedef struct { void *tex; const void *sampler; uint32_t sampler_id; } texbind;
 
@@ -222,11 +226,24 @@ static struct {
 
 static vert g_batch[BATCH_VERTS], g_input[MAX_INPUT];
 
-static const struct { uint64_t vert, frag; } DEFAULT_HASHES[BS_GUI_KINDS] = {
-    [BS_GUI_SPRITE] = { 0x8282a7fd2258877eull, 0xb5e5007fc478cdb3ull },
-    [BS_GUI_TEXT] = { 0x49fcde6e1c6c85f2ull, 0xaade23ff4bd42853ull },
-    [BS_GUI_BAR] = { 0x187c5f764d50f7fdull, 0x5013b18e7281a1feull },
-    [BS_GUI_FLAG] = { 0xa70ff1be41321565ull, 0x5da7d89a65a9fd10ull },
+/* M.x of the uber shader. */
+enum { M_PLAIN, M_STARTEND, M_FLAG, M_PROGRESS, M_GREY, M_TEXT_GREY };
+
+/* Every shader pair we mirror: the class gives the vertex layout, constants and
+ * texture count, the mode the pixel code. */
+static const struct { uint64_t vert, frag; uint8_t cls, mode; } VARIANTS[BS_GUI_KINDS] = {
+    [BS_GUI_SPRITE] = { 0x8282a7fd2258877eull, 0xb5e5007fc478cdb3ull, BS_GUI_SPRITE, M_PLAIN },
+    [BS_GUI_TEXT] = { 0x49fcde6e1c6c85f2ull, 0xaade23ff4bd42853ull, BS_GUI_TEXT, M_PLAIN },
+    [BS_GUI_BAR] = { 0x187c5f764d50f7fdull, 0x5013b18e7281a1feull, BS_GUI_BAR, M_STARTEND },
+    [BS_GUI_FLAG] = { 0xa70ff1be41321565ull, 0x5da7d89a65a9fd10ull, BS_GUI_FLAG, M_FLAG },
+    [BS_GUI_SPRITE_GREY] = { 0x8282a7fd2258877eull, 0x58e3418fe297df93ull,
+                             BS_GUI_SPRITE, M_GREY },
+    [BS_GUI_ONLY_UP] = { 0xb7723384e7225733ull, 0x98763b20f9c1cdedull, BS_GUI_SPRITE, M_PLAIN },
+    [BS_GUI_ONLY_GREY] = { 0xb7723384e7225733ull, 0x521f467e4c33178dull, BS_GUI_SPRITE, M_GREY },
+    [BS_GUI_TARGET] = { 0x23fbd0a2cbfa3456ull, 0x95e0a85f7a73d37bull, BS_GUI_SPRITE, M_PLAIN },
+    [BS_GUI_BUTTON_TEXT] = { 0x49fcde6e1c6c85f2ull, 0x3d73566f114a0f93ull,
+                             BS_GUI_TEXT, M_PLAIN },
+    [BS_GUI_PROGRESS] = { 0x187c5f764d50f7fdull, 0xfaa0a8906d3fe337ull, BS_GUI_BAR, M_PROGRESS },
 };
 static struct { uint64_t vert, frag; } g_hashes[BS_GUI_KINDS];
 
@@ -457,7 +474,7 @@ static bool layout_of(const uint8_t *prog, pinfo *p) {
         if (u32_at(a + 0x1c) || a[0x20]) return false;      /* stream, divisor */
         if (offset == 0 && type == GL_FLOAT && size == 3) pos = true;
         else if (offset == 12 && type == GL_FLOAT && size == 2) uv = true;
-        else if (offset == 20 && p->kind == BS_GUI_TEXT && type == GL_UNSIGNED_BYTE &&
+        else if (offset == 20 && p->cls == BS_GUI_TEXT && type == GL_UNSIGNED_BYTE &&
                  a[0x21] && (size == 4 || size == GL_BGRA)) {
             colour = true;
             p->bgra = size == GL_BGRA;
@@ -468,7 +485,32 @@ static bool layout_of(const uint8_t *prog, pinfo *p) {
     p->pos = 0;
     p->uv = 12;
     p->colour = 20;
-    return pos && uv && colour == (p->kind == BS_GUI_TEXT);
+    return pos && uv && colour == (p->cls == BS_GUI_TEXT);
+}
+
+static bool word_char(char c) { return isalnum((unsigned char)c) || c == '_'; }
+
+/* The next whole identifier `word` at or after p. */
+static const char *find_word(const char *src, const char *p, const char *word) {
+    const size_t n = strlen(word);
+    for (p = strstr(p, word); p; p = strstr(p + 1, word))
+        if ((p == src || !word_char(p[-1])) && !word_char(p[n])) return p;
+    return NULL;
+}
+
+static bool defines(const char *src, const char *name) {
+    for (const char *p = strstr(src, "#define"); p; p = strstr(p + 7, "#define"))
+        if (find_word(src, p + 7, name) == skip_space(p + 7)) return true;
+    return false;
+}
+
+/* A define the source also tests changes code we do not mirror. One that is
+ * never used again (flag_sprite) changes nothing. */
+static bool conditional_on(const char *src, const char *name) {
+    if (!defines(src, name)) return false;
+    unsigned uses = 0;
+    for (const char *p = find_word(src, src, name); p; p = find_word(src, p + 1, name)) uses++;
+    return uses > 1;
 }
 
 static void classify_new(pinfo *p, const uint8_t *prog) {
@@ -478,13 +520,20 @@ static void classify_new(pinfo *p, const uint8_t *prog) {
     const uint64_t vh = bs_gui_batch_body_hash(v), fh = bs_gui_batch_body_hash(f);
     const char *why = "hash";
     if (v && f &&
-        (strstr(v, "#define ANIMATED") || strstr(f, "#define ANIMATED") ||
-         strstr(v, "#define MASKING") || strstr(f, "#define MASKING"))) {
+        (conditional_on(v, "ANIMATED") || conditional_on(f, "ANIMATED") ||
+         conditional_on(v, "MASKING") || conditional_on(f, "MASKING"))) {
         why = "ANIMATED/MASKING";
     } else if (vh && fh) {
-        for (int k = 0; k < BS_GUI_KINDS; k++)
-            if (g_hashes[k].vert == vh && g_hashes[k].frag == fh) p->kind = k;
+        for (int k = 0; k < BS_GUI_KINDS; k++) {
+            if (g_hashes[k].vert != vh || g_hashes[k].frag != fh) continue;
+            p->kind = k;
+            p->cls = VARIANTS[k].cls;
+            p->mode = VARIANTS[k].mode;
+        }
     }
+    /* The two defines that change code we do mirror. */
+    if (p->kind == BS_GUI_BUTTON_TEXT && defines(f, "DISABLED")) p->mode = M_TEXT_GREY;
+    if (p->kind == BS_GUI_TARGET) p->flip = defines(v, "PDX_OPENGL");
     if (p->kind >= 0 && !layout_of(prog, p)) {
         p->kind = -1;
         why = "vertex layout";
@@ -532,15 +581,20 @@ static const pinfo *classify(const uint8_t *prog) {
 
 static const char UBER_VS[] =
     "#version 120\n"
-    "attribute vec4 p, t, k, m;\n"
-    "varying vec4 T, K, M;\n"
-    "void main() { gl_Position = p; T = t; K = k; M = m; }\n";
+    "attribute vec4 p, t, k, m, n;\n"
+    "varying vec4 T, K, M, N;\n"
+    "void main() { gl_Position = p; T = t; K = k; M = m; N = n; }\n";
 
 static const char UBER_FS[] =
     "#version 120\n"
     "uniform sampler2D S[16];\n"
     "uniform vec4 F[72];             /* 9 flag designs, 8 vec4 each */\n"
-    "varying vec4 T, K, M;\n"
+    "varying vec4 T, K, M, N;\n"
+    "\n"
+    "vec3 grey(vec3 s) {                             /* GreyOutLuminosity */\n"
+    "    float g = 0.212671 * s.r + 0.715160 * s.g + 0.072169 * s.b;\n"
+    "    return (vec3(g * 0.85) + s * (1.0 - 0.85)) * 0.75;\n"
+    "}\n"
     "\n"
     "vec4 X(float u, vec2 a) {\n"
     "    if (u < 7.5) {\n"
@@ -581,7 +635,23 @@ static const char UBER_FS[] =
     "            c = mix(c, z, z.a);\n"
     "            c.a = mid.a;\n"
     "            gl_FragColor = c * K;\n"
-    "        } else gl_FragColor = X(M.z, v);        /* second colour is (1,1,1,1) */\n"
+    "        } else gl_FragColor = X(M.z, v) * N;    /* second colour */\n"
+    "        return;\n"
+    "    }\n"
+    "    if (M.x > 4.5) {                            /* button text, disabled */\n"
+    "        vec4 c = X(M.y, T.xy);\n"
+    "        c.rgb += M.w;\n"
+    "        c *= K;\n"
+    "        gl_FragColor = vec4(grey(c.rgb), c.a);\n"
+    "        return;\n"
+    "    }\n"
+    "    if (M.x > 3.5) {                            /* button, Disable */\n"
+    "        vec4 c = X(M.y, T.xy);\n"
+    "        gl_FragColor = vec4(grey(c.rgb), c.a) * K;\n"
+    "        return;\n"
+    "    }\n"
+    "    if (M.x > 2.5) {                            /* progress, Texture */\n"
+    "        gl_FragColor = X(T.x <= M.w ? M.y : M.z, T.xy);\n"
     "        return;\n"
     "    }\n"
     "    int d = int(M.w + 0.5) * 8;                 /* flag_sprite, Up */\n"
@@ -640,8 +710,8 @@ static bool gl_objects(void) {
     const uint32_t p = glCreateProgram();
     glAttachShader(p, vs);
     glAttachShader(p, fs);
-    static const char *const names[4] = { "p", "t", "k", "m" };
-    for (uint32_t i = 0; i < 4; i++) glBindAttribLocation(p, i, names[i]);
+    static const char *const names[ATTRS] = { "p", "t", "k", "m", "n" };
+    for (uint32_t i = 0; i < ATTRS; i++) glBindAttribLocation(p, i, names[i]);
     glLinkProgram(p);
     glDeleteShader(vs);
     glDeleteShader(fs);
@@ -712,14 +782,14 @@ static void flush(void) {
         glBindBuffer(GL_ARRAY_BUFFER, G.ring[G.rotor++ % RING]);
         glBufferData(GL_ARRAY_BUFFER, (intptr_t)G.b.n * (intptr_t)sizeof(vert), g_batch,
                      GL_STREAM_DRAW);
-        for (uint32_t a = 0; a < 4; a++) {
+        for (uint32_t a = 0; a < ATTRS; a++) {
             glVertexAttribPointer(a, 4, GL_FLOAT, 0, sizeof(vert),
                                   (const void *)(uintptr_t)(16 * a));
             glVertexAttribDivisorARB(a, 0);
             glEnableVertexAttribArray(a);
         }
         glDrawArrays(GL_TRIANGLES, 0, (int)G.b.n);
-        for (uint32_t a = 0; a < 4; a++) glDisableVertexAttribArray(a);
+        for (uint32_t a = 0; a < ATTRS; a++) glDisableVertexAttribArray(a);
         glBindBuffer(GL_ARRAY_BUFFER, 0);
         glUseProgram(prog ? u32_at(prog) : 0);
         s[S_LAYOUT_DIRTY] = 1;
@@ -912,11 +982,13 @@ static void rec_scissor(void *ctx, const void *rect) {
 
 /* ---- one draw ------------------------------------------------------------ */
 
-/* Constant slot as the engine's draw would upload it, with `vec4s` present. */
-static const float *constants(const uint8_t *s, unsigned slot, int vec4s) {
+/* Constant slot of which the first `floats` exist. A buffer holds its struct
+ * size in floats (progress bars 25, flags 54), not whole vec4s; the slot count
+ * is that rounded up. */
+static const float *constants(const uint8_t *s, unsigned slot, int floats) {
     const uint8_t *cb = ptr_at(s + S_CB + 16 * slot + 8);
-    if (!cb || (int32_t)u32_at(s + S_CB + 16 * slot) < vec4s ||
-        (int64_t)u32_at(cb) < 4 * vec4s)
+    if (!cb || (int32_t)u32_at(s + S_CB + 16 * slot) < (floats + 3) / 4 ||
+        (int64_t)u32_at(cb) < floats)
         return NULL;
     return ptr_at(cb + 8);
 }
@@ -985,17 +1057,14 @@ static int build(const uint8_t *s, const pinfo *p, int32_t count, int32_t first)
     if (!vb) return -R_VB;
     const int32_t offset = own ? G.r.vb[0].offset : (int32_t)u32_at(s + S_VB_OFFSET);
     const int32_t stride = own ? G.r.vb[0].stride : (int32_t)u32_at(s + S_VB_STRIDE);
-    if (stride != (p->kind == BS_GUI_TEXT ? 24 : 20) || offset < 0 || first < 0) return -R_VB;
+    if (stride != (p->cls == BS_GUI_TEXT ? 24 : 20) || offset < 0 || first < 0) return -R_VB;
 
-    const bool text = p->kind == BS_GUI_TEXT;
-    static const int need[BS_GUI_KINDS] = { 6, 5, 7, 14 };
-    const float *C = constants(s, text ? 1 : 0, need[p->kind]);
-    const float *add = text ? constants(s, 0, 1) : NULL;
+    const bool text = p->cls == BS_GUI_TEXT;
+    static const int need[4] = { 22, 20, 25, FLAG_CB };     /* floats read below */
+    const float *C = constants(s, text ? 1 : 0, need[p->cls]);
+    const float *add = text ? constants(s, 0, 3) : NULL;
     if (!C || (text && !add)) return -R_CONSTANTS;
     if (text && (add[0] != add[1] || add[0] != add[2])) return -R_UNIFORM;
-    if (p->kind == BS_GUI_BAR &&
-        (C[20] != 1 || C[21] != 1 || C[22] != 1 || C[23] != 1))
-        return -R_UNIFORM;
 
     pthread_mutex_lock(&V.lock);
     const vbent *e = *vb_slot(vb);      /* only live buffers have an entry */
@@ -1024,12 +1093,14 @@ static int build(const uint8_t *s, const pinfo *p, int32_t count, int32_t first)
         o->t[1] = uv[1];
         o->t[2] = o->t[3] = 0;
         memcpy(o->k, C + 16, sizeof o->k);
-        o->m[0] = o->m[2] = o->m[3] = 0;
-        o->m[1] = 0;
-        switch (p->kind) {
+        o->m[0] = (float)p->mode;
+        o->m[1] = o->m[2] = o->m[3] = 0;
+        memset(o->n, 0, sizeof o->n);
+        switch (p->cls) {
         case BS_GUI_SPRITE:
             o->t[0] += C[20];
             o->t[1] += C[21];
+            if (p->flip) o->t[1] = 1 - o->t[1];
             break;
         case BS_GUI_TEXT: {
             const uint8_t *c = src + p->colour;
@@ -1040,15 +1111,14 @@ static int build(const uint8_t *s, const pinfo *p, int32_t count, int32_t first)
         }
         case BS_GUI_BAR:
             o->t[1] = -o->t[1];
-            o->m[0] = 1;
             o->m[3] = C[24];
+            memcpy(o->n, C + 20, sizeof o->n);
             break;
         default:
             o->t[0] += C[20];
             o->t[1] += C[21];
             o->t[2] = clamp01(uv[0] * 1000);
             o->t[3] = clamp01(uv[1] * 1000);
-            o->m[0] = 2;
             break;
         }
     }
@@ -1078,8 +1148,8 @@ static int batch_draw(int32_t count, int32_t first) {
     const pinfo *p = classify(prog);
     if (!p || p->kind < 0) return -R_UNKNOWN;
 
-    static const uint32_t units_needed[BS_GUI_KINDS] = { 1, 1, 2, 4 };
-    const uint32_t ntex = units_needed[p->kind];
+    static const uint32_t units_needed[4] = { 1, 1, 2, 4 };
+    const uint32_t ntex = units_needed[p->cls];
     texbind want[4];
     for (uint32_t i = 0; i < ntex; i++) {
         if (!(G.r.tex_mask & (1u << i))) return -R_TEXTURE;
@@ -1101,8 +1171,8 @@ static int batch_draw(int32_t count, int32_t first) {
 
     /* The flag design, once the units are known. */
     float design[FLAG_FLOATS] = { 0 };
-    if (p->kind == BS_GUI_FLAG) {
-        const float *C = constants(s, 0, 14);
+    if (p->cls == BS_GUI_FLAG) {
+        const float *C = constants(s, 0, FLAG_CB);
         memcpy(design + 4, C + 26, 2 * sizeof(float));          /* SymbolPos */
         memcpy(design + 6, C + 44, 2 * sizeof(float));          /* SymbolSize */
         memcpy(design + 8, C + 28, 12 * sizeof(float));         /* three colours */
@@ -1126,7 +1196,7 @@ static int batch_draw(int32_t count, int32_t first) {
             else unit[i] = (uint32_t)u;
         }
         uint32_t d = 0;
-        if (fits && p->kind == BS_GUI_FLAG) {
+        if (fits && p->cls == BS_GUI_FLAG) {
             design[0] = (float)unit[2];                         /* symbol */
             design[1] = (float)unit[3];                         /* background */
             while (d < G.b.flags &&
@@ -1137,7 +1207,7 @@ static int batch_draw(int32_t count, int32_t first) {
         if (fits) {
             memcpy(G.b.tex, add, used * sizeof *add);
             G.b.units = used;
-            if (p->kind == BS_GUI_FLAG) {
+            if (p->cls == BS_GUI_FLAG) {
                 if (d == G.b.flags)
                     memcpy(G.b.f + G.b.flags++ * FLAG_FLOATS, design, sizeof design);
                 for (int i = 0; i < n; i++) g_input[i].m[3] = (float)d;
@@ -1155,7 +1225,7 @@ static int batch_draw(int32_t count, int32_t first) {
     }
     for (int i = 0; i < n; i++) {
         g_input[i].m[1] = (float)unit[0];
-        if (p->kind == BS_GUI_BAR || p->kind == BS_GUI_FLAG) g_input[i].m[2] = (float)unit[1];
+        if (p->cls == BS_GUI_BAR || p->cls == BS_GUI_FLAG) g_input[i].m[2] = (float)unit[1];
     }
     vert *o = g_batch + G.b.n;
     if (mode == GL_TRIANGLES) {
@@ -1296,8 +1366,8 @@ void bs_gui_batch_end(void) {
 
 static void reset_hashes(void) {
     for (int k = 0; k < BS_GUI_KINDS; k++) {
-        g_hashes[k].vert = DEFAULT_HASHES[k].vert;
-        g_hashes[k].frag = DEFAULT_HASHES[k].frag;
+        g_hashes[k].vert = VARIANTS[k].vert;
+        g_hashes[k].frag = VARIANTS[k].frag;
     }
 }
 
