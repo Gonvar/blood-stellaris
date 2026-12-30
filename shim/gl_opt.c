@@ -14,6 +14,7 @@
 #include <time.h>
 
 #include "gl_opt.h"
+#include "gui_batch.h"
 #include "mtl_prof.h"
 
 #define VBUP_OFFSET 0x29e98c4ull
@@ -64,6 +65,7 @@ static struct {
     bool orphan, orphan_all, ring, cursor, lod, single, mt, mt_done;
     bool vbup_live, lod_live;
     bool prof, tex_rotate, tex_live, glyph_pbo, glyph_live, msaa_live, gui_live;
+    bool gui_batch, table_wrapped, table_refused;
     unsigned requested, installed;
 } S;
 
@@ -82,6 +84,39 @@ static void say(const char *fmt, ...) {
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     if (S.log) S.log(buf);
+}
+
+/* ---- G1 (gui_batch.c) ---------------------------------------------------- */
+
+/* Fallbacks for binaries built without gui_batch.c; its definitions win. */
+#define WEAK __attribute__((weak))
+WEAK int bs_gui_batch_on_vb_upload(void *vb, const void *data, uint32_t offset, uint32_t size,
+                                   uint32_t stride) {
+    (void)vb, (void)data, (void)offset, (void)size, (void)stride;
+    return 0;
+}
+WEAK int bs_gui_batch_is_active(void) { return 0; }
+WEAK void bs_gui_batch_begin(void *gui) { (void)gui; }
+WEAK void bs_gui_batch_end(void) {}
+WEAK void bs_gui_batch_set_log(void (*log)(const char *line)) { (void)log; }
+WEAK void bs_gui_batch_set_draw_alias(void *fn) { (void)fn; }
+WEAK uint64_t bs_gui_batch_recorded(void) { return 0; }
+
+/* Show every chunk to the batcher; true if it will upload all of them later.
+ * The chunks are contiguous from offset 0. */
+static bool gui_takes_upload(bs_vb *vb, const void **datas, const int32_t *counts, int n) {
+    uint32_t offset = 0;
+    bool all = true, any = false;
+    for (int i = 0; i < n; i++) {
+        if (counts[i] <= 0) continue;
+        const uint32_t size = (uint32_t)counts[i] * (uint32_t)vb->stride;
+        if (!datas[i] ||
+            !bs_gui_batch_on_vb_upload(vb, datas[i], offset, size, (uint32_t)vb->stride))
+            all = false;
+        any = true;
+        offset += size;
+    }
+    return any && all;
 }
 
 /* ---- vertex buffer orphaning --------------------------------------------- */
@@ -142,6 +177,12 @@ static void first_sight(_Atomic uint64_t *slot, const char *which, const bs_vb *
  * read at an offset, which this upload hook cannot do. */
 void bs_gl_vbup(void *dev, bs_vb *vb, const void **datas, const int32_t *counts, int n) {
     int chunks = n;             /* what the original still has to upload */
+    if (vb && vb->name && datas && counts && n > 0 && vb->stride > 0 &&
+        gui_takes_upload(vb, datas, counts, n)) {
+        /* With n = 0 the original only runs its state epilogue. */
+        bs_gl_vbup_orig(dev, vb, datas, counts, 0);
+        return;
+    }
     if (vb && vb->name && counts && n > 0 && vb->stride > 0 && vb->capacity > 0) {
         const bool trail = vb == global_at(TRAIL_VB_OFFSET);
         const bool particle = !trail && vb == global_at(PARTICLE_VB_OFFSET);
@@ -774,10 +815,13 @@ int bs_gl_sdl_attr(int attr, int value) {
     return bs_gl_sdl_attr_orig(attr, value);
 }
 
-/* ---- GUI draw counter (W5 diagnostic, BS_MTL_PROFILE only) ----------------
+/* ---- GUI list bracket and draw counter ------------------------------------
+ * The call of +0x287d1bc at +0x287d560 draws one GUI list. It is hooked once,
+ * for the G1 batcher (BS_GUI_BATCH) and the W5 counter (BS_MTL_PROFILE).
  * The engine draws through its device table: [+0x35d2a68] arrays and
  * [+0x35d2a70] elements. Counted while the GUI renderer +0x287d430 (called at
- * +0x2531b04) runs, and separately under +0x287d1bc (called at +0x287d560). */
+ * +0x2531b04) runs, and separately under +0x287d1bc. The table is wrapped at
+ * the first list: renderer init +0x29cd1c8 fills it after the constructor. */
 #define GUI_PASS_SITE 0x2531b04ull
 #define GUI_PASS_CALLER 0x2531aecull
 #define GUI_PASS_CALLER_LEN 0x84
@@ -820,10 +864,55 @@ static void gui_pass(void *gui) {
     gui_in_pass = 0;
 }
 
+static const uint8_t *gui_base;
+
+static void wrap_draw_table(void) {
+    static const uint64_t slot[2] = { DRAW_ARRAYS_SLOT, DRAW_ELEMENTS_SLOT };
+    static const uint64_t fn[2] = { DRAW_ARRAYS_OFFSET, DRAW_ELEMENTS_OFFSET };
+    const draw_fn counter[2] = { count_arrays, count_elements };
+    for (int i = 0; i < 2; i++) {
+        draw_fn *at = (draw_fn *)(uintptr_t)(gui_base + slot[i]);
+        const draw_fn now = *at;
+        if (now == counter[i]) continue;
+        if ((uintptr_t)now != (uintptr_t)gui_base + fn[i]) {
+            if (!S.table_refused)
+                say("gl_opt gui_counter draw table +0x%llx holds another function, not wrapped",
+                    (unsigned long long)slot[i]);
+            S.table_refused = true;
+            continue;
+        }
+        draw_orig[i] = now;
+        *at = counter[i];
+        if (!S.table_wrapped)
+            say("gl_opt gui_counter draw table +0x%llx/+0x%llx wrapped", DRAW_ARRAYS_SLOT,
+                DRAW_ELEMENTS_SLOT);
+        S.table_wrapped = true;
+    }
+}
+
 static void gui_list(void *gui, void *list) {
-    gui_in_list = pthread_main_np() != 0;
-    gui_list_orig(gui, list);
-    gui_in_list = 0;
+    if (!pthread_main_np()) {
+        gui_list_orig(gui, list);
+        return;
+    }
+    if (S.gui_live) wrap_draw_table();
+    /* Without the upload hook the batcher's vertex copies would go stale. */
+    const bool batch = S.gui_batch && S.vbup_live && bs_gui_batch_is_active();
+    const unsigned was = gui_in_list;
+    gui_in_list = 1;
+    if (batch) {
+        /* Recorded draws never reach the table; count them here. */
+        const uint64_t before = bs_gui_batch_recorded();
+        bs_gui_batch_begin(gui);
+        gui_list_orig(gui, list);
+        bs_gui_batch_end();
+        const uint64_t n = bs_gui_batch_recorded() - before;
+        gui_draws += n;
+        if (gui_in_pass) gui_pass_draws += n;
+    } else {
+        gui_list_orig(gui, list);
+    }
+    gui_in_list = was;
 }
 
 /* ---- frame statistics ----------------------------------------------------- */
@@ -1067,36 +1156,33 @@ static void install_backbuffer(const bs_image_info *img) {
     S.msaa_live = a && b;
 }
 
-/* The two table entries are data: verify what they point to. */
-static void install_gui_counter(const bs_image_info *img) {
+/* One hook on +0x287d560 for both users; the profiler adds the pass hook and
+ * arms the table wrap. */
+static void install_gui(const bs_image_info *img) {
     static bs_hook pass, list;
-    S.requested += 3;
-    uint64_t arrays, elements;
-    memcpy(&arrays, img->base + DRAW_ARRAYS_SLOT, sizeof arrays);
-    memcpy(&elements, img->base + DRAW_ELEMENTS_SLOT, sizeof elements);
-    if (!text_matches(img, GUI_PASS_CALLER, GUI_PASS_CALLER_LEN, GUI_PASS_CALLER_HASH) ||
-        !text_matches(img, GUI_PASS_OFFSET, GUI_PASS_LEN, GUI_PASS_HASH) ||
-        !text_matches(img, GUI_LIST_OFFSET, GUI_LIST_LEN, GUI_LIST_HASH) ||
-        arrays != (uintptr_t)img->base + DRAW_ARRAYS_OFFSET ||
-        elements != (uintptr_t)img->base + DRAW_ELEMENTS_OFFSET) {
-        say("gl_opt gui_counter@0x%llx refused: game bytes differ from the verified build",
+    /* BL +0x287d1bc (word 0x97ffff17) */
+    static const uint8_t BL_LIST[4] = { 0x17, 0xff, 0xff, 0x97 };
+    S.requested += S.prof ? 3 : 1;
+    if (!text_matches(img, GUI_LIST_OFFSET, GUI_LIST_LEN, GUI_LIST_HASH) ||
+        memcmp(img->base + GUI_LIST_SITE, BL_LIST, sizeof BL_LIST) ||
+        (S.prof &&
+         (!text_matches(img, GUI_PASS_CALLER, GUI_PASS_CALLER_LEN, GUI_PASS_CALLER_HASH) ||
+          !text_matches(img, GUI_PASS_OFFSET, GUI_PASS_LEN, GUI_PASS_HASH)))) {
+        say("gl_opt gui_list@0x%llx refused: game bytes differ from the verified build",
             GUI_LIST_OFFSET);
         return;
     }
-    if (!call_patch(img, &list, "gui_counter_list", GUI_LIST_SITE, GUI_LIST_OFFSET,
-                    (void *)gui_list, (void **)&gui_list_orig) ||
+    gui_base = img->base;
+    bs_gui_batch_set_draw_alias((void *)count_arrays);
+    if (!call_patch(img, &list, "gui_list", GUI_LIST_SITE, GUI_LIST_OFFSET, (void *)gui_list,
+                    (void **)&gui_list_orig) ||
+        !S.prof ||
         !call_patch(img, &pass, "gui_counter_pass", GUI_PASS_SITE, GUI_PASS_OFFSET,
                     (void *)gui_pass, (void **)&gui_pass_orig))
         return;
-    draw_orig[0] = (draw_fn)(uintptr_t)arrays;
-    draw_orig[1] = (draw_fn)(uintptr_t)elements;
-    const draw_fn counters[2] = { count_arrays, count_elements };
-    memcpy((uint8_t *)img->base + DRAW_ARRAYS_SLOT, &counters[0], sizeof counters[0]);
-    memcpy((uint8_t *)img->base + DRAW_ELEMENTS_SLOT, &counters[1], sizeof counters[1]);
     S.installed++;
     S.gui_live = true;
-    say("gl_opt gui_counter draw table +0x%llx/+0x%llx wrapped", DRAW_ARRAYS_SLOT,
-        DRAW_ELEMENTS_SLOT);
+    say("gl_opt gui_counter armed: wraps the draw table at the first GUI list");
 }
 
 static void install_phase9(const bs_image_info *img) {
@@ -1119,7 +1205,7 @@ static void install_phase9(const bs_image_info *img) {
         S.glyph_live = entry_patch(img, &glyph, "glyph_update", GLYPH_OFFSET, GLYPH_LEN,
                                    GLYPH_HASH, (void *)bs_gl_glyph_update,
                                    (void **)&bs_gl_glyph_orig);
-    if (S.prof) install_gui_counter(img);
+    if (S.prof || S.gui_batch) install_gui(img);
 }
 
 void bs_gl_setup(const bs_image_info *img, bs_gl_log_fn log) {
@@ -1130,7 +1216,10 @@ void bs_gl_setup(const bs_image_info *img, bs_gl_log_fn log) {
     S.lod = on("BS_ADAPTIVE_LOD");
     S.single = on("BS_GL_SINGLE_DATA");
     S.mt = on("BS_GL_MT");
-    if (S.orphan || S.ring) install_vbup(img);
+    S.gui_batch = on("BS_GUI_BATCH");
+    bs_gui_batch_set_log(log);
+    /* The batcher mirrors vertex uploads through the same hook. */
+    if (S.orphan || S.ring || S.gui_batch) install_vbup(img);
     if (S.lod) install_lod(img);
     install_fx(img);
     install_phase9(img);

@@ -43,6 +43,13 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                                  [--glyph-pbo|--no-glyph-pbo]
                                  [--no-backbuffer-msaa|--keep-backbuffer-msaa]
                                  [--skin-blend|--no-skin-blend]
+                                 [--no-blood-hyperlane]
+                                 [--gui-batch|--no-gui-batch] [--gui-batch-record-only]
+                                 [--gfx-scan-tick|--no-gfx-scan-tick]
+                                 [--locator-memo|--locator-memo-shadow|--no-locator-memo]
+                                 [--entity-ensure-tick|--no-entity-ensure-tick]
+                                 [--ship-half-rate|--no-ship-half-rate]
+                                 [--no-half-rate-fx]
                                  [-- game args...]
   --vanilla   no injection at all
   --probe     hook and count, every call passes through (default)
@@ -81,16 +88,19 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                    --deadline-cut --mesh-instance and BS_GL_ORPHAN_ALL=1
                    and BS_EMITTER_GUARD=1 (drop dead emitters before drawing)
                    --tex-rotate --glyph-pbo --no-backbuffer-msaa --skin-blend
+                   --blood-hyperlane --gui-batch --gfx-scan-tick --locator-memo
+                   --entity-ensure-tick
                    A BS_* variable set to 0 still wins, e.g. BS_GL_ORPHAN=0
   --play60-max     3,200-ship mega-battle preset, 100% ship hulls visible:
               --play60 --mesh-lod --mesh-lod-max-r 1.35 --mesh-batch
               --particle-cap 120 --trail-thin 4 --sim-share 0.30
+              --ship-half-rate --half-rate-fx
               (most FPS in big battles; fewer effects and turrets)
   --particle-cap N after N particle batches in a frame, add no more emitters
                    (0 = off; BS_PARTICLE_CAP)
   --trail-thin K   with over 100 trails, draw 1 in K (0 = off; BS_TRAIL_THIN)
   --half-rate-fx   over 16 ms per frame, simulate particles every other frame
-                   with the full time step (BS_HALF_RATE_FX=1)
+                   with the full time step (BS_HALF_RATE_FX=1; on in --play60-max)
   --mesh-batch     draw rigid groups sub-mesh first (BS_MESH_BATCH=1)
   --mesh-instance  draw identical rigid ships instanced (BS_MESH_INSTANCE=1;
               on in --play60; BS_DUMP_SHADERS=dir saves the shaders)
@@ -152,8 +162,23 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                    (BS_HYPERLANE_PROBE=1; changes nothing)
   --blood-hyperlane-shadow  also solve misses with Blood and compare
                    (BS_BLOOD_HYPERLANE_SHADOW=1; wins)
-  --blood-hyperlane  answer misses from Blood (BS_BLOOD_HYPERLANE=1; only after
-                   a shadow run with 0 mismatches)
+  --blood-hyperlane  answer misses from Blood (BS_BLOOD_HYPERLANE=1; on in
+                   --play60/--play60-max)
+  --gui-batch      record GUI draws and merge them (BS_GUI_BATCH=1; on in
+              --play60*; --gui-batch-record-only / BS_GUI_BATCH_RECORD_ONLY=1
+              records and logs without batched drawing)
+  --gfx-scan-tick  scan the galaxy's ships once per tick (BS_GFX_SCAN_TICK=1;
+              on in --play60*)
+  --locator-memo   memo locator name lookups (BS_LOCATOR_MEMO=1; on in --play60*;
+              --locator-memo-shadow / BS_LOCATOR_MEMO_SHADOW=1 checks every hit)
+  --entity-ensure-tick  re-check ship entities once per tick
+              (BS_ENTITY_ENSURE_TICK=1; on in --play60*)
+  --ship-half-rate update small distant ships every other frame; visual
+              (BS_SHIP_HALF_RATE=1; on in --play60-max only, needs --mesh-lod)
+  --no-blood-hyperlane / --no-gui-batch / --no-gfx-scan-tick /
+  --no-locator-memo / --no-entity-ensure-tick / --no-ship-half-rate /
+  --no-half-rate-fx
+                   leave that patch out, also from the presets
   --prefetch-handles  also prefetch in the ship, fleet and ship-list loops
                    (BS_PREFETCH_HANDLES=1; needs --prefetch)
   --no-mesh-inst-anim  leave animated ships out of instancing
@@ -190,6 +215,11 @@ dshadow="${BS_DAMAGE_MEMO_SHADOW:-0}" deadline="${BS_DEADLINE_CUT:-0}" share="${
 prefer="${BS_PREFER:-fps}" no_chunk=0 no_pmemo=0 no_deadline=0
 mbatch="${BS_MESH_BATCH:-0}" minst="${BS_MESH_INSTANCE:-0}" eguard="${BS_EMITTER_GUARD:-0}"
 pcap="${BS_PARTICLE_CAP:-0}" tthin="${BS_TRAIL_THIN:-0}" halffx="${BS_HALF_RATE_FX:-0}"
+# Phase 10. o_ holds the explicit flags.
+guib="${BS_GUI_BATCH:-0}" guirec="${BS_GUI_BATCH_RECORD_ONLY:-0}" gscan="${BS_GFX_SCAN_TICK:-0}"
+lmemo="${BS_LOCATOR_MEMO:-0}" lshadow="${BS_LOCATOR_MEMO_SHADOW:-0}"
+ensure="${BS_ENTITY_ENSURE_TICK:-0}" shiphalf="${BS_SHIP_HALF_RATE:-0}"
+o_guib="" o_gscan="" o_lmemo="" o_ensure="" o_shiphalf="" o_halffx="" no_hyper=0
 lodpx="${BS_MESH_LOD_PX:-}" lodratio="${BS_MESH_LOD_RATIO:-}" lodmaxr="${BS_MESH_LOD_MAX_R:-}"
 # Explicit flags, applied after the loop so that a later preset cannot undo them.
 o_pcap="" o_tthin="" o_share="" no_tmemo=0 no_minst=0
@@ -246,7 +276,21 @@ while [ $# -gt 0 ]; do
         --no-vsync) novsync=1 ;;
         --particle-cap) [ $# -ge 2 ] || { usage >&2; exit 2; }; o_pcap="$2"; shift ;;
         --trail-thin) [ $# -ge 2 ] || { usage >&2; exit 2; }; o_tthin="$2"; shift ;;
-        --half-rate-fx) halffx=1 ;;
+        --half-rate-fx) o_halffx=1 ;;
+        --no-half-rate-fx) o_halffx=0 ;;
+        --no-blood-hyperlane) no_hyper=1 ;;
+        --gui-batch) o_guib=1 ;;
+        --no-gui-batch) o_guib=0 ;;
+        --gui-batch-record-only) guirec=1 ;;
+        --gfx-scan-tick) o_gscan=1 ;;
+        --no-gfx-scan-tick) o_gscan=0 ;;
+        --locator-memo) o_lmemo=1 ;;
+        --locator-memo-shadow) lshadow=1 ;;
+        --no-locator-memo) o_lmemo=0 ;;
+        --entity-ensure-tick) o_ensure=1 ;;
+        --no-entity-ensure-tick) o_ensure=0 ;;
+        --ship-half-rate) o_shiphalf=1 ;;
+        --no-ship-half-rate) o_shiphalf=0 ;;
         --mesh-batch) mbatch=1 ;;
         --mesh-instance) minst=1 ;;
         --no-mesh-instance) no_minst=1 ;;
@@ -286,6 +330,7 @@ while [ $# -gt 0 ]; do
                       share="${BS_SIM_SHARE_MIN:-0.30}"
                       # Turrets are r 0.81-1.15, the smallest ship hull 1.66.
                       lodmaxr="${lodmaxr:-1.35}"
+                      shiphalf="${BS_SHIP_HALF_RATE:-1}" halffx="${BS_HALF_RATE_FX:-1}"
                   fi
                   mode=active turbo=0 hz=60 target=60
                   eguard="${BS_EMITTER_GUARD:-1}"
@@ -301,7 +346,10 @@ while [ $# -gt 0 ]; do
                   tmemo="${BS_TARGET_MEMO:-1}" minst="${BS_MESH_INSTANCE:-1}"
                   range="${BS_RANGE_PREFILTER:-1}"
                   texrot="${BS_TEX_ROTATE:-1}" glyph="${BS_GLYPH_PBO:-1}"
-                  bbmsaa="${BS_BACKBUFFER_MSAA:-0}" skinblend="${BS_SKIN_BLEND:-1}" ;;
+                  bbmsaa="${BS_BACKBUFFER_MSAA:-0}" skinblend="${BS_SKIN_BLEND:-1}"
+                  hyper="${BS_BLOOD_HYPERLANE:-1}" guib="${BS_GUI_BATCH:-1}"
+                  gscan="${BS_GFX_SCAN_TICK:-1}" lmemo="${BS_LOCATOR_MEMO:-1}"
+                  ensure="${BS_ENTITY_ENSURE_TICK:-1}" ;;
         --chunk-opt) chunk=1 ;;
         --no-chunk-opt) no_chunk=1 ;;
         --ship-chunk) [ $# -ge 2 ] || { usage >&2; exit 2; }; schunk="$2"; shift ;;
@@ -334,6 +382,11 @@ done
 [ "$no_tmemo" = 0 ] || tmemo=0
 [ "$no_minst" = 0 ] || minst=0
 [ "$no_range" = 0 ] || range=0
+[ "$no_hyper" = 0 ] || hyper=0
+guib="${o_guib:-$guib}" gscan="${o_gscan:-$gscan}" lmemo="${o_lmemo:-$lmemo}"
+ensure="${o_ensure:-$ensure}" shiphalf="${o_shiphalf:-$shiphalf}" halffx="${o_halffx:-$halffx}"
+# --no-locator-memo also drops the shadow mode, which would install the hook.
+[ "$o_lmemo" != 0 ] || lshadow=0
 texrot="${o_texrot:-$texrot}" glyph="${o_glyph:-$glyph}"
 bbmsaa="${o_bbmsaa:-$bbmsaa}" skinblend="${o_skinblend:-$skinblend}"
 pcap="${o_pcap:-$pcap}" tthin="${o_tthin:-$tthin}" share="${o_share:-$share}"
@@ -392,7 +445,7 @@ args=(-gdpr-compliant "$@")
 
 if [ "$mode" = vanilla ]; then
     [ -z "$auto" ] || { echo "--auto-cmd/BS_AUTO_CMD needs the shim; use --probe" >&2; exit 2; }
-    case "$worker$math$prefetch$opinion$novsync$coalesce$orphan$ring$nocopy$cursor$lod$orphan_all$single$glmt$msort$mlod$census$nosleep$chunk$tmemo$tshadow$pmemo$dmemo$dshadow$deadline$mbatch$minst$eguard$halffx${pcap#0}${tthin#0}${share#0}${target#0}$vblank${battle#0}$range$rshadow$hyper$hshadow$hprobe$phandles${mtlprof#0}${texrot#0}${glyph#0}${skinblend#0}$([ "$bbmsaa" != 0 ] || echo 1)" in
+    case "$worker$math$prefetch$opinion$novsync$coalesce$orphan$ring$nocopy$cursor$lod$orphan_all$single$glmt$msort$mlod$census$nosleep$chunk$tmemo$tshadow$pmemo$dmemo$dshadow$deadline$mbatch$minst$eguard$halffx${pcap#0}${tthin#0}${share#0}${target#0}$vblank${battle#0}$range$rshadow$hyper$hshadow$hprobe$phandles${mtlprof#0}${texrot#0}${glyph#0}${skinblend#0}$([ "$bbmsaa" != 0 ] || echo 1)$guib$guirec$gscan$lmemo$lshadow$ensure$shiphalf" in
         *[1-9]*) echo "performance patches need the shim; use --probe or --turbo" >&2; exit 2 ;;
     esac
     unset DYLD_INSERT_LIBRARIES
@@ -425,6 +478,9 @@ export BS_DEADLINE_CUT="$deadline" BS_SIM_SHARE_MIN="$share" BS_PREFER="$prefer"
 export BS_VBLANK_PACE="$vblank" BS_BATTLE_FPS="$battle" BS_PREFETCH_HANDLES="$phandles"
 export BS_RANGE_PREFILTER="$range" BS_RANGE_PREFILTER_SHADOW="$rshadow"
 export BS_BLOOD_HYPERLANE="$hyper" BS_BLOOD_HYPERLANE_SHADOW="$hshadow" BS_HYPERLANE_PROBE="$hprobe"
+export BS_GUI_BATCH="$guib" BS_GUI_BATCH_RECORD_ONLY="$guirec" BS_GFX_SCAN_TICK="$gscan"
+export BS_LOCATOR_MEMO="$lmemo" BS_LOCATOR_MEMO_SHADOW="$lshadow"
+export BS_ENTITY_ENSURE_TICK="$ensure" BS_SHIP_HALF_RATE="$shiphalf"
 [ -z "$guard" ] || export BS_STUTTER_GUARD_MS="$guard"
 [ -z "$smooth" ] || export BS_SMOOTH_AUTOSAVE="$smooth"
 [ -z "$typeema" ] || export BS_TICK_TYPE_EMA="$typeema"

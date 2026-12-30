@@ -1,7 +1,10 @@
-/* Phase 9A tests on a real offscreen GL 2.1 Metal context. */
+/* Phase 9A and G1 tests on a real offscreen GL 2.1 Metal context. */
 #include <OpenGL/OpenGL.h>
 #include <OpenGL/gl.h>
 #include <OpenGL/glext.h>
+#include <arm_neon.h>
+#include <ctype.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +13,7 @@
 
 #include "arm64_hook.h"
 #include "gl_opt.h"
+#include "gui_batch.h"
 #include "mtl_prof.h"
 
 static int failures;
@@ -334,6 +338,1030 @@ static void test_glyph(void) {
     bs_gl_glyph_config(false);
 }
 
+/* ---- G1: GUI batcher ------------------------------------------------------ */
+
+/* A stand-in engine with the real structure offsets and table slots. The same
+ * list is drawn through it directly and then inside the G1 bracket. Shader
+ * bodies are our own rewrites; with the game installed its real bodies are
+ * read from gfx/FX and drawn too. */
+
+#define SLOT(off) (((off) - 0x9d8) / 8)
+#define FAKE_BYTES 0x3604800         /* past bs_gl_vbup's GL pointers */
+#define GUI_W 640
+#define GUI_H 480
+#define PLATES 30
+
+typedef struct { uint32_t name, vs, fs, pad; uint8_t *attrs; uint32_t nattrs; int u0, u1; } gprog;
+typedef struct { uint32_t sampler_id, name; uint8_t pad[0x10], cube; } gtex;
+typedef struct { uint32_t id, unit; float bias; int32_t min, mag, wrap; } gsampler;
+typedef struct { uint32_t floats, pad; float *data; uint32_t version; } gcb;
+
+static uint8_t *fake, gS[0x200];
+static uint8_t *gSp = gS;
+#define CTX ((void *)&gSp)
+static void **gtable;
+
+#define FIELD(type, off) (*(type *)(void *)(gS + (off)))
+
+static void engine_disable_attrs(const gprog *p) {
+    for (uint32_t i = 0; p && i < p->nattrs; i++) {
+        uint32_t loc;
+        memcpy(&loc, p->attrs + 0x28 * i + 0xc, sizeof loc);
+        glDisableVertexAttribArray(loc);
+    }
+}
+
+static void engine_program(void *ctx, gprog *p) {
+    (void)ctx;
+    if (!p || FIELD(gprog *, 0x70) == p) return;
+    engine_disable_attrs(FIELD(gprog *, 0x70));
+    glUseProgram(p->name);
+    FIELD(gprog *, 0x70) = p;
+    gS[0x168] = 1;
+}
+
+static void engine_vbbind(void *ctx, uint32_t n, bs_vb **vbs, uint32_t first,
+                          const int32_t *offsets, const int32_t *strides) {
+    (void)ctx;
+    engine_disable_attrs(FIELD(gprog *, 0x70));
+    for (uint32_t i = 0; i < n; i++) {
+        bs_vb *vb = vbs[i];
+        const uint32_t s = first + i;
+        if (!vb || !vb->name) continue;
+        FIELD(bs_vb *, 0x128 + 8 * s) = vb;
+        FIELD(int32_t, 0x148 + 4 * s) = offsets ? offsets[i] : 0;
+        FIELD(int32_t, 0x158 + 4 * s) = strides ? strides[i] : vb->stride;
+        if (!s) FIELD(int32_t, 0x64) = vb->capacity;
+    }
+    gS[0x168] = 1;
+}
+
+static unsigned dead_binds;         /* binds of a destroyed texture */
+static void engine_texdel(gtex *t) { t->pad[0] = 1; }
+
+static void engine_bind_tex(uint32_t unit, void *tex, const void *sampler, uint32_t aniso) {
+    (void)aniso;
+    gtex *t = tex;
+    dead_binds += t->pad[0];
+    const gsampler *s = sampler;
+    glActiveTexture(GL_TEXTURE0 + unit);
+    glBindTexture(GL_TEXTURE_2D, t->name);
+    if (!s) return;
+    glTexEnvf(GL_TEXTURE_FILTER_CONTROL, GL_TEXTURE_LOD_BIAS, s->bias);
+    if (t->sampler_id == s->id) return;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, s->min);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, s->mag);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, s->wrap);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, s->wrap);
+    t->sampler_id = s->id;
+}
+
+static void engine_textures(void *ctx, uint32_t n, gtex **tex, uint32_t stages, uint32_t first,
+                            const gsampler **samplers) {
+    (void)ctx;
+    for (uint32_t i = 0; (stages & 1) && i < n; i++) {
+        const gsampler *s = samplers ? samplers[i] : NULL;
+        engine_bind_tex(s ? s->unit : first + i, tex[i] ? tex[i] : FIELD(gtex *, 0x98), s, 0);
+    }
+}
+
+typedef struct {
+    uint8_t on, alpha_test, separate, pad;
+    uint32_t src, dst, eq, src_a, dst_a, eq_a, alpha_func;
+    uint8_t mask[4];
+} gblend;
+typedef struct { uint8_t test, write, pad[2]; uint32_t func; uint8_t stencil, rest[27]; } gdepth;
+typedef struct { uint32_t cull_face, polygon, front; uint8_t scissor, cull, pad[2]; } graster;
+_Static_assert(sizeof(gblend) == 36 && sizeof(gdepth) == 36 && sizeof(graster) == 16, "state");
+
+static void engine_blend(void *ctx, const gblend *b) {
+    (void)ctx;
+    if (!b) b = FIELD(const gblend *, 0x80);
+    if (b->on) glEnable(GL_BLEND);
+    else glDisable(GL_BLEND);
+    glBlendFuncSeparate(b->src, b->dst, b->src_a, b->dst_a);
+    glBlendEquationSeparate(b->eq, b->eq_a);
+    glColorMask(b->mask[0], b->mask[1], b->mask[2], b->mask[3]);
+    memcpy(gS + 0x0c, b, sizeof *b);
+}
+
+static void engine_depth(void *ctx, const gdepth *d) {
+    (void)ctx;
+    if (!d) d = FIELD(const gdepth *, 0x88);
+    if (d->test) glEnable(GL_DEPTH_TEST);
+    else glDisable(GL_DEPTH_TEST);
+    glDepthMask(d->write);
+    memcpy(gS + 0x30, d, sizeof *d);
+}
+
+static void engine_raster(void *ctx, const graster *r) {
+    (void)ctx;
+    if (!r) r = FIELD(const graster *, 0x90);
+    if (r->scissor) glEnable(GL_SCISSOR_TEST);
+    else glDisable(GL_SCISSOR_TEST);
+    if (r->cull) glEnable(GL_CULL_FACE);
+    else glDisable(GL_CULL_FACE);
+    glCullFace(r->cull_face);
+    glFrontFace(r->front);
+    memcpy(gS + 0x54, r, sizeof *r);
+}
+
+static void engine_scissor(void *ctx, const int32_t *r) {
+    (void)ctx;
+    glScissor(r[0], FIELD(int32_t, 0xac) - r[3], r[2] > r[0] ? r[2] - r[0] : 0,
+              r[3] > r[1] ? r[3] - r[1] : 0);
+}
+
+static void engine_topology(void *ctx, uint32_t mode) {
+    (void)ctx;
+    FIELD(uint32_t, 0x08) = mode;
+}
+
+static void engine_cb_fill(void *ctx, gcb *cb, const float *data, int n) {
+    (void)ctx;
+    memcpy(cb->data, data, (size_t)n * sizeof *data);
+    cb->version++;
+}
+
+static void engine_cb_bind(void *ctx, gcb *cb, uint32_t stages, uint32_t slot) {
+    (void)ctx, (void)stages;
+    FIELD(uint32_t, 0xc8 + 16 * slot) = (cb->floats + 3) / 4;
+    FIELD(gcb *, 0xd0 + 16 * slot) = cb;
+}
+
+static unsigned vbup_chunks;
+static void engine_vbup(void *dev, bs_vb *vb, const void **datas, const int32_t *counts, int n) {
+    (void)dev;
+    glBindBuffer(GL_ARRAY_BUFFER, vb->name);
+    GLintptr at = 0;
+    for (int i = 0; i < n; i++) {
+        glBufferSubData(GL_ARRAY_BUFFER, at, (GLsizeiptr)counts[i] * vb->stride, datas[i]);
+        at += (GLintptr)counts[i] * vb->stride;
+        vbup_chunks++;
+    }
+    engine_disable_attrs(FIELD(gprog *, 0x70));
+    gS[0x168] = 1;
+}
+
+static void *engine_vbnew(void *ctx, const void *data, uint32_t count, uint32_t stride) {
+    (void)ctx;
+    bs_vb *vb = malloc(sizeof *vb);
+    *vb = (bs_vb){ .stride = (int32_t)stride, .capacity = (int32_t)count };
+    glGenBuffers(1, &vb->name);
+    glBindBuffer(GL_ARRAY_BUFFER, vb->name);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)count * stride, data, GL_STATIC_DRAW);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    return vb;
+}
+
+static void engine_vbdel(void *vb) {
+    if (!vb) return;
+    glDeleteBuffers(1, &((bs_vb *)vb)->name);
+    free(vb);
+}
+
+static void engine_draw(void *ctx, int32_t count, int32_t first) {
+    (void)ctx;
+    const gprog *p = FIELD(gprog *, 0x70);
+    if (count <= 0) count = FIELD(int32_t, 0x64);
+    for (unsigned slot = 0; slot < 2; slot++) {
+        const gcb *cb = FIELD(gcb *, 0xd0 + 16 * slot);
+        const int loc = slot ? p->u1 : p->u0;
+        if (loc >= 0 && cb) glUniform4fv(loc, FIELD(int32_t, 0xc8 + 16 * slot), cb->data);
+    }
+    if (gS[0x168]) {
+        const bs_vb *vb = FIELD(bs_vb *, 0x128);
+        glBindBuffer(GL_ARRAY_BUFFER, vb->name);
+        for (uint32_t i = 0; i < p->nattrs; i++) {
+            const uint8_t *a = p->attrs + 0x28 * i;
+            uint32_t v[5];
+            memcpy(v, a + 0xc, sizeof v);       /* loc, size, type, offset, stream */
+            glVertexAttribPointer(v[0], (GLint)v[1], v[2], a[0x21], FIELD(int32_t, 0x158),
+                                  (const void *)(uintptr_t)(v[3] +
+                                                            (uint32_t)FIELD(int32_t, 0x148)));
+            glVertexAttribDivisorARB(v[0], 0);
+            glEnableVertexAttribArray(v[0]);
+        }
+        gS[0x168] = 0;
+    }
+    glDrawArrays(FIELD(uint32_t, 0x08), first, count);
+}
+
+/* The catch-all stubs: every argument register, x8 and a stack argument. */
+typedef struct { long v[4]; } probe_result;
+typedef probe_result (*probe_fn)(long, long, long, long, long, long, long, long, long,
+                                 float32x4_t, float32x4_t, float32x4_t, float32x4_t,
+                                 float32x4_t, float32x4_t, float32x4_t, float32x4_t);
+static unsigned probe_ok;
+static probe_result engine_probe(long a, long b, long c, long d, long e, long f, long g, long h,
+                                 long s, float32x4_t q0, float32x4_t q1, float32x4_t q2,
+                                 float32x4_t q3, float32x4_t q4, float32x4_t q5, float32x4_t q6,
+                                 float32x4_t q7) {
+    const float32x4_t q[8] = { q0, q1, q2, q3, q4, q5, q6, q7 };
+    bool ok = a == 11 && b == 12 && c == 13 && d == 14 && e == 15 && f == 16 && g == 17 &&
+              h == 18 && s == 19;
+    for (int i = 0; i < 8; i++)
+        ok = ok && vgetq_lane_f32(q[i], 0) == (float)(100 + i) &&
+             vgetq_lane_f32(q[i], 3) == (float)(200 + i);
+    probe_ok += ok;
+    return (probe_result){ { a + h, b + s, 3, 4 } };
+}
+
+static void call_probe(void) {
+    float32x4_t q[8];
+    for (int i = 0; i < 8; i++)
+        q[i] = (float32x4_t){ (float)(100 + i), 0, 0, (float)(200 + i) };
+    const probe_fn f = (probe_fn)gtable[SLOT(0xc98)];
+    const probe_result r = f(11, 12, 13, 14, 15, 16, 17, 18, 19, q[0], q[1], q[2], q[3], q[4],
+                             q[5], q[6], q[7]);
+    CHECK(r.v[0] == 29 && r.v[1] == 31 && r.v[2] == 3 && r.v[3] == 4);
+}
+
+static void *probe_thread(void *unused) {
+    call_probe();
+    return unused;
+}
+
+/* Like the backend functions that set state through the table (+0x29e75f0):
+ * such calls must take effect at once. */
+static const gblend *reset_blend;
+static unsigned reset_applied;
+__attribute__((noinline)) static void engine_reset(void *ctx) {
+    ((void (*)(void *, const gblend *))gtable[SLOT(0xb68)])(ctx, reset_blend);
+    GLint src = 0, dst = 0;
+    glGetIntegerv(GL_BLEND_SRC_RGB, &src);
+    glGetIntegerv(GL_BLEND_DST_RGB, &dst);
+    reset_applied += (uint32_t)src == reset_blend->src && (uint32_t)dst == reset_blend->dst;
+}
+
+/* ---- shaders ---- */
+
+#define PRE "#version 120\n#define float4 vec4\n#define float3 vec3\n#define float2 vec2\n" \
+    "#define float4x4 mat4\n#define tex2D texture2D\n#define lerp mix\n"                   \
+    "#define mul(a, b) ((a) * (b))\n#define saturate(x) clamp(x, 0.0, 1.0)\n"
+#define M4(n) "mat4(" n "[0], " n "[1], " n "[2], " n "[3])"
+
+/* %s: helper functions, then the glsl_main body. */
+static const char *const TEMPLATE[BS_GUI_KINDS][2] = {
+    [BS_GUI_SPRITE] = {
+        PRE "uniform vec4 UNIFORM0[7];\n#define WorldViewProjectionMatrix " M4("UNIFORM0") "\n"
+        "#define Offset UNIFORM0[5].xy\n"
+        "struct VS_INPUT { vec3 vPosition; vec2 vTexCoord; };\n"
+        "struct VS_OUTPUT { vec4 vPosition; vec2 vTexCoord; };\n"
+        "attribute vec3 a0; attribute vec2 a1; varying vec2 V0;\n%s\n"
+        "VS_OUTPUT glsl_main(VS_INPUT v) %s\n"
+        "void main() { VS_OUTPUT o = glsl_main(VS_INPUT(a0, a1)); gl_Position = o.vPosition;"
+        " V0 = o.vTexCoord; }\n",
+        PRE "uniform vec4 UNIFORM0[7];\n#define Color UNIFORM0[4]\n"
+        "uniform sampler2D MapTexture;\n"
+        "struct VS_OUTPUT { vec4 vPosition; vec2 vTexCoord; };\nvarying vec2 V0;\n%s\n"
+        "vec4 glsl_main(VS_OUTPUT v) %s\n"
+        "void main() { gl_FragColor = glsl_main(VS_OUTPUT(vec4(0.0), V0)); }\n" },
+    [BS_GUI_TEXT] = {
+        PRE "uniform vec4 UNIFORM1[5];\n#define _TextMatrix_ " M4("UNIFORM1") "\n"
+        "#define _TextModColor_ UNIFORM1[4]\n"
+        "struct VS_DEFAULT_TEXT_INPUT { vec4 vPosition; vec2 vTexCoord; vec4 vColor; };\n"
+        "struct VS_DEFAULT_TEXT_OUTPUT { vec4 vPosition; vec2 vTexCoord; vec4 vColor; };\n"
+        "attribute vec4 a0; attribute vec2 a1; attribute vec4 a2;\n"
+        "varying vec2 V0; varying vec4 V1;\n%s\n"
+        "VS_DEFAULT_TEXT_OUTPUT glsl_main(VS_DEFAULT_TEXT_INPUT v) %s\n"
+        "void main() { VS_DEFAULT_TEXT_OUTPUT o ="
+        " glsl_main(VS_DEFAULT_TEXT_INPUT(a0, a1, a2)); gl_Position = o.vPosition;"
+        " V0 = o.vTexCoord; V1 = o.vColor; }\n",
+        PRE "uniform vec4 UNIFORM0[1];\n#define _TextColorAdd_ UNIFORM0[0]\n"
+        "uniform sampler2D SimpleTexture;\n"
+        "struct VS_DEFAULT_TEXT_OUTPUT { vec4 vPosition; vec2 vTexCoord; vec4 vColor; };\n"
+        "varying vec2 V0; varying vec4 V1;\n%s\n"
+        "vec4 glsl_main(VS_DEFAULT_TEXT_OUTPUT v) %s\n"
+        "void main() { gl_FragColor ="
+        " glsl_main(VS_DEFAULT_TEXT_OUTPUT(vec4(0.0), V0, V1)); }\n" },
+    [BS_GUI_BAR] = {
+        PRE "uniform vec4 UNIFORM0[7];\n#define WorldViewProjectionMatrix " M4("UNIFORM0") "\n"
+        "struct VS_INPUT { vec4 vPosition; vec2 vTexCoord; };\n"
+        "struct VS_OUTPUT { vec4 vPosition; vec2 vTexCoord0; };\n"
+        "attribute vec4 a0; attribute vec2 a1; varying vec2 V0;\n%s\n"
+        "VS_OUTPUT glsl_main(VS_INPUT v) %s\n"
+        "void main() { VS_OUTPUT o = glsl_main(VS_INPUT(a0, a1)); gl_Position = o.vPosition;"
+        " V0 = o.vTexCoord0; }\n",
+        PRE "uniform vec4 UNIFORM0[7];\n#define vFirstColor UNIFORM0[4]\n"
+        "#define vSecondColor UNIFORM0[5]\n#define CurrentState UNIFORM0[6].x\n"
+        "uniform sampler2D TextureOne, TextureTwo;\n"
+        "struct VS_OUTPUT { vec4 vPosition; vec2 vTexCoord0; };\nvarying vec2 V0;\n%s\n"
+        "vec4 glsl_main(VS_OUTPUT v) %s\n"
+        "void main() { gl_FragColor = glsl_main(VS_OUTPUT(vec4(0.0), V0)); }\n" },
+    [BS_GUI_FLAG] = {
+        PRE "uniform vec4 UNIFORM0[14];\n#define WorldViewProjectionMatrix " M4("UNIFORM0") "\n"
+        "#define Offset UNIFORM0[5].xy\n"
+        "struct VS_INPUT { vec3 vPosition; vec2 vTexCoord; };\n"
+        "struct VS_OUTPUT { vec4 vPosition; vec2 vTexCoord; vec2 vFullTexCoord; };\n"
+        "attribute vec3 a0; attribute vec2 a1; varying vec2 V0, V1;\n%s\n"
+        "VS_OUTPUT glsl_main(VS_INPUT v) %s\n"
+        "void main() { VS_OUTPUT o = glsl_main(VS_INPUT(a0, a1)); gl_Position = o.vPosition;"
+        " V0 = o.vTexCoord; V1 = o.vFullTexCoord; }\n",
+        PRE "uniform vec4 UNIFORM0[14];\n#define ModulateColor UNIFORM0[4]\n"
+        "#define SymbolPos UNIFORM0[6].zw\n#define SymbolSize UNIFORM0[11].xy\n"
+        "#define BGPos UNIFORM0[11].zw\n#define BGSize UNIFORM0[12].xy\n"
+        "#define MaskOffset UNIFORM0[12].zw\n#define MaskSize UNIFORM0[13].xy\n"
+        "vec4 BackgroundColor[4];\n"
+        "uniform sampler2D FrameTexture, MaskingTexture, SymbolTexture, BackgroundTexture;\n"
+        "struct VS_OUTPUT { vec4 vPosition; vec2 vTexCoord; vec2 vFullTexCoord; };\n"
+        "varying vec2 V0, V1;\n%s\n"
+        "vec4 glsl_main(VS_OUTPUT v) %s\n"
+        "void main() { for (int i = 0; i < 3; i++) BackgroundColor[i] = UNIFORM0[7 + i];\n"
+        " gl_FragColor = glsl_main(VS_OUTPUT(vec4(0.0), V0, V1)); }\n" },
+};
+
+static const char *const OWN_BODY[BS_GUI_KINDS][2] = {
+    [BS_GUI_SPRITE] = {
+        "{ VS_OUTPUT o; o.vPosition = mul(WorldViewProjectionMatrix, float4(v.vPosition, 1.0));"
+        " o.vTexCoord = v.vTexCoord + Offset; return o; }",
+        "{ return tex2D(MapTexture, v.vTexCoord) * Color; }" },
+    [BS_GUI_TEXT] = {
+        "{ VS_DEFAULT_TEXT_OUTPUT o; o.vPosition = mul(_TextMatrix_, v.vPosition);"
+        " o.vTexCoord = v.vTexCoord; o.vColor = v.vColor * _TextModColor_; return o; }",
+        "{ vec4 c = tex2D(SimpleTexture, v.vTexCoord); c.rgb += _TextColorAdd_.rgb;"
+        " return c * v.vColor; }" },
+    [BS_GUI_BAR] = {
+        "{ VS_OUTPUT o; o.vPosition = mul(WorldViewProjectionMatrix, v.vPosition);"
+        " o.vTexCoord0 = vec2(v.vTexCoord.x, -v.vTexCoord.y); return o; }",
+        "{ vec2 a = v.vTexCoord0; a.y = a.y / 3.0 + 1.0 / 3.0;"
+        " vec2 b = a + vec2(0.0, 1.0 / 3.0);"
+        " vec2 e = b + vec2(1.0 - CurrentState, 1.0 / 3.0);"
+        " if (v.vTexCoord0.x > CurrentState)"
+        " return tex2D(TextureTwo, v.vTexCoord0) * vSecondColor;"
+        " vec4 q = tex2D(TextureOne, a), m = tex2D(TextureOne, b), z = tex2D(TextureOne, e);"
+        " vec4 c = mix(mix(m, q, q.a), z, z.a); c.a = m.a; return c * vFirstColor; }" },
+    [BS_GUI_FLAG] = {
+        "{ VS_OUTPUT o; o.vPosition = mul(WorldViewProjectionMatrix, float4(v.vPosition, 1.0));"
+        " o.vTexCoord = v.vTexCoord + Offset;"
+        " o.vFullTexCoord = saturate(v.vTexCoord * 1000.0); return o; }",
+        "{ vec2 f = v.vFullTexCoord; vec4 g = tex2D(BackgroundTexture, (f - BGPos) / BGSize);"
+        " vec4 c = saturate(vec4(0.0, 0.0, 0.0, 1.0) + BackgroundColor[0] * g.r"
+        " + BackgroundColor[1] * g.g + BackgroundColor[2] * g.b);"
+        " vec2 u = (f - SymbolPos) / SymbolSize;"
+        " if (u.x >= 0.0 && u.x <= 1.0 && u.y >= 0.0 && u.y <= 1.0) {"
+        " vec4 y = tex2D(SymbolTexture, u); c.rgb = mix(c.rgb, y.rgb, y.a); }"
+        " c.a = saturate(c.a) * tex2D(MaskingTexture, (f - MaskOffset) / MaskSize).a;"
+        " vec4 r = tex2D(FrameTexture, v.vTexCoord) * ModulateColor;"
+        " c.rgb = mix(c.rgb * c.a, r.rgb, r.a); c.a = max(c.a, r.a); return c; }" },
+};
+
+typedef struct { char *helpers[BS_GUI_KINDS][2], *body[BS_GUI_KINDS][2]; } game_bodies;
+
+static char *slurp(const char *dir, const char *name) {
+    char path[1024];
+    snprintf(path, sizeof path, "%s/gfx/FX/%s", dir, name);
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    char *s = calloc(1, 1 << 20);
+    const size_t n = fread(s, 1, (1 << 20) - 1, f);
+    fclose(f);
+    s[n] = 0;
+    return s;
+}
+
+/* The [[ ]] block containing `needle`. */
+static char *block_with(const char *file, const char *needle) {
+    for (const char *p = file ? strstr(file, "[[") : NULL; p; p = strstr(p + 2, "[[")) {
+        const char *end = strstr(p, "]]");
+        const char *hit = strstr(p, needle);
+        if (end && hit && hit < end) return strndup(p + 2, (size_t)(end - p - 2));
+    }
+    return NULL;
+}
+
+/* The braces of main() in `MainCode <name>`. */
+static char *main_body(const char *file, const char *name) {
+    char key[64];
+    snprintf(key, sizeof key, "MainCode %s", name);
+    const char *p = file ? strstr(file, key) : NULL;
+    while (p && isalnum((unsigned char)p[strlen(key)])) p = strstr(p + 1, key);
+    p = p ? strstr(p, "[[") : NULL;
+    p = p ? strstr(p, "main") : NULL;
+    p = p ? strchr(p, '{') : NULL;
+    if (!p) return NULL;
+    int depth = 0;
+    for (const char *q = p; *q; q++) {
+        if (*q == '{') depth++;
+        else if (*q == '}' && !--depth) return strndup(p, (size_t)(q - p + 1));
+    }
+    return NULL;
+}
+
+static bool load_game(game_bodies *g) {
+    char fallback[1024];
+    const char *dir = getenv("STELLARIS_DIR");
+    if (!dir) {
+        snprintf(fallback, sizeof fallback,
+                 "%s/Library/Application Support/Steam/steamapps/common/Stellaris",
+                 getenv("HOME"));
+        dir = fallback;
+    }
+    char *button = slurp(dir, "buttonstate.shader"), *text = slurp(dir, "text.shader"),
+         *lib = slurp(dir, "text.fxh"), *bar = slurp(dir, "progress_startend.shader"),
+         *flag = slurp(dir, "flag_sprite.shader");
+    memset(g, 0, sizeof *g);
+    g->body[BS_GUI_SPRITE][0] = main_body(button, "VertexShader");
+    g->body[BS_GUI_SPRITE][1] = main_body(button, "PixelShaderUp");
+    g->body[BS_GUI_TEXT][0] = main_body(text, "VertexShaderText");
+    g->body[BS_GUI_TEXT][1] = main_body(text, "PixelShaderText");
+    g->helpers[BS_GUI_TEXT][0] = block_with(lib, "DefaultTextVertexShader");
+    g->helpers[BS_GUI_TEXT][1] = block_with(lib, "DefaultTextPixelShader");
+    g->body[BS_GUI_BAR][0] = main_body(bar, "VertexShader");
+    g->body[BS_GUI_BAR][1] = main_body(bar, "PixelTexture");
+    g->body[BS_GUI_FLAG][0] = main_body(flag, "VertexShader");
+    g->body[BS_GUI_FLAG][1] = main_body(flag, "PixelShaderUp");
+    g->helpers[BS_GUI_FLAG][1] = block_with(flag, "GetFlagColor( float2 vUV )");
+    free(button), free(text), free(lib), free(bar), free(flag);
+    for (int k = 0; k < BS_GUI_KINDS; k++)
+        if (!g->body[k][0] || !g->body[k][1]) return false;
+    return g->helpers[BS_GUI_TEXT][0] && g->helpers[BS_GUI_TEXT][1] &&
+           g->helpers[BS_GUI_FLAG][1];
+}
+
+static GLuint gui_shader(GLenum type, const char *src) {
+    const GLuint s = glCreateShader(type);
+    glShaderSource(s, 1, &src, NULL);
+    glCompileShader(s);
+    GLint ok = 0;
+    glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        glGetShaderInfoLog(s, sizeof log, NULL, log);
+        printf("%s\n%s\n", log, src);
+    }
+    CHECK(ok);
+    return s;
+}
+
+static void gui_program(gprog *p, int kind, const char *vs_src, const char *fs_src) {
+    static uint8_t attrs[16][3 * 0x28];
+    static unsigned next;
+    *p = (gprog){ .name = glCreateProgram(), .attrs = attrs[next++] };
+    const GLuint vs = gui_shader(GL_VERTEX_SHADER, vs_src),
+                 fs = gui_shader(GL_FRAGMENT_SHADER, fs_src);
+    glAttachShader(p->name, vs);
+    glAttachShader(p->name, fs);
+    /* Not locations 0..2 in order: the batcher must use the engine's. */
+    glBindAttribLocation(p->name, 0, "a0");
+    glBindAttribLocation(p->name, 5, "a1");
+    glBindAttribLocation(p->name, 2, "a2");
+    glLinkProgram(p->name);
+    GLint ok = 0;
+    glGetProgramiv(p->name, GL_LINK_STATUS, &ok);
+    CHECK(ok);
+    p->nattrs = kind == BS_GUI_TEXT ? 3 : 2;
+    for (uint32_t i = 0; i < p->nattrs; i++) {
+        uint8_t *a = p->attrs + 0x28 * i;
+        const char name[3] = { 'a', (char)('0' + i), 0 };
+        const uint32_t v[5] = { (uint32_t)glGetAttribLocation(p->name, name),
+                                i == 0 ? 3 : i == 1 ? 2 : 4,
+                                i == 2 ? GL_UNSIGNED_BYTE : GL_FLOAT,
+                                i == 0 ? 0 : i == 1 ? 12 : 20, 0 };
+        memset(a, 0, 0x28);
+        memcpy(a + 0xc, v, sizeof v);
+        a[0x21] = i == 2;
+    }
+    p->u0 = glGetUniformLocation(p->name, "UNIFORM0");
+    p->u1 = glGetUniformLocation(p->name, "UNIFORM1");
+    glUseProgram(p->name);
+    static const char *const samplers[] = { "MapTexture", "SimpleTexture", "TextureOne",
+        "TextureTwo", "FrameTexture", "MaskingTexture", "SymbolTexture", "BackgroundTexture" };
+    static const int unit[] = { 0, 0, 0, 1, 0, 1, 2, 3 };
+    for (int i = 0; i < 8; i++) glUniform1i(glGetUniformLocation(p->name, samplers[i]), unit[i]);
+    glUseProgram(0);
+}
+
+/* ---- scene ---- */
+
+static uint32_t seed;
+static uint32_t rnd(uint32_t n) {
+    seed = seed * 1664525u + 1013904223u;
+    return (seed >> 8) % n;
+}
+
+static void gui_texture(gtex *t, int w, int h, bool mips) {
+    uint8_t *d = malloc((size_t)w * (size_t)h * 4);
+    for (int i = 0; i < w * h * 4; i++)
+        d[i] = (uint8_t)((i & 3) == 3 && rnd(4) ? 255 : rnd(256));
+    *t = (gtex){ 0 };
+    glGenTextures(1, &t->name);
+    glBindTexture(GL_TEXTURE_2D, t->name);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_BGRA, GL_UNSIGNED_BYTE, d);
+    if (mips) glGenerateMipmapEXT(GL_TEXTURE_2D);
+    else glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    free(d);
+}
+
+typedef struct { float p[3], t[2]; } sprite_vertex;
+typedef struct { float p[3], t[2]; uint8_t c[4]; } text_vertex;
+
+static struct {
+    gprog prog[BS_GUI_KINDS], unknown, other_text;
+    gtex tile, icon, strip, font, inline_icon, bar, empty, frame, mask, symbol[3], back[3],
+        many[20];
+    bs_vb *tile_vb, *icon_vb, *strip_vb, *bar_vb, *flag_vb, *count_vb, *text_vb, *dyn_vb;
+    gcb cb0, cb1;
+    float data0[64], data1[64];
+    unsigned draws, expect_unsupported, expect_dropped, expect_partial;
+    bool probe_in_list, threads;
+} SC;
+
+static const gsampler smp_linear = { 1, 0, 0, GL_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE };
+static const gsampler smp_wrap = { 2, 0, 0, GL_LINEAR, GL_LINEAR, GL_REPEAT };
+static const gsampler smp_near = { 3, 0, 0, GL_NEAREST, GL_NEAREST, GL_REPEAT };
+static const gsampler smp_near1 = { 3, 1, 0, GL_NEAREST, GL_NEAREST, GL_REPEAT };
+static const gsampler smp_flag[4] = {
+    { 4, 0, 0, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE },
+    { 4, 1, 0, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE },
+    { 4, 2, 0, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE },
+    { 4, 3, 0, GL_LINEAR_MIPMAP_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE },
+};
+
+#define GB(src_, dst_, eqa) { .on = 1, .separate = 1, .src = src_, .dst = dst_,            \
+    .eq = GL_FUNC_ADD, .src_a = src_, .dst_a = dst_, .eq_a = eqa, .mask = { 1, 1, 1, 1 } }
+static const gblend blend_normal = GB(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_FUNC_ADD);
+static const gblend blend_text = GB(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_MAX);
+static const gblend blend_add = GB(GL_SRC_ALPHA, GL_ONE, GL_FUNC_ADD);
+static const gdepth depth_off = { .func = GL_ALWAYS };
+/* The quads are clockwise on screen: a flipped expansion would be culled. */
+static const graster raster_gui = { GL_BACK, 0, GL_CW, 0, 1, { 0 } };
+static const graster raster_clip = { GL_BACK, 0, GL_CW, 1, 1, { 0 } };
+
+#define T(type, off) ((type)gtable[SLOT(off)])
+static void use(gprog *p) { T(void (*)(void *, gprog *), 0xad0)(CTX, p); }
+static void set_blend(const gblend *b) { T(void (*)(void *, const gblend *), 0xb68)(CTX, b); }
+static void set_raster(const graster *r) { T(void (*)(void *, const graster *), 0xba8)(CTX, r); }
+static void set_depth(const gdepth *d) { T(void (*)(void *, const gdepth *), 0xb88)(CTX, d); }
+static void set_scissor(int l, int t, int r, int b) {
+    const int32_t rect[4] = { l, t, r, b };
+    T(void (*)(void *, const int32_t *), 0xc40)(CTX, rect);
+}
+static void set_vb(bs_vb *vb) {
+    T(void (*)(void *, uint32_t, bs_vb **, uint32_t, const int32_t *, const int32_t *), 0xb08)
+        (CTX, 1, &vb, 0, NULL, NULL);
+}
+static void set_tex(gtex *t, const gsampler *s) {
+    T(void (*)(void *, uint32_t, gtex **, uint32_t, uint32_t, const gsampler **), 0xbe8)
+        (CTX, 1, &t, 1, 0, &s);
+}
+static void constants_of(gcb *cb, const float *data, int vec4s, uint32_t slot) {
+    cb->floats = (uint32_t)vec4s * 4;
+    T(void (*)(void *, gcb *, const float *, int), 0xb50)(CTX, cb, data, vec4s * 4);
+    T(void (*)(void *, gcb *, uint32_t, uint32_t), 0xb48)(CTX, cb, 2, slot);
+}
+static void topology(uint32_t mode) { T(void (*)(void *, uint32_t), 0xa58)(CTX, mode); }
+static void draw(int count) {
+    SC.draws++;
+    T(void (*)(void *, int32_t, int32_t), 0xa68)(CTX, count, 0);
+}
+static void upload(bs_vb *vb, const void *data, int count) {
+    const void *datas[1] = { data };
+    const int32_t counts[1] = { count };
+    T(bs_vbup_fn, 0xb00)(CTX, vb, datas, counts, 1);
+}
+
+static void matrix(float *m, float x, float y, float sx, float sy) {
+    memset(m, 0, 16 * sizeof *m);
+    m[0] = 2.f / GUI_W * sx;
+    m[5] = -2.f / GUI_H * sy;
+    m[10] = 1;
+    m[12] = x * 2.f / GUI_W - 1;
+    m[13] = 1 - y * 2.f / GUI_H;
+    m[15] = 1;
+}
+
+/* Constant slot 0 of a sprite: matrix, colour, offset. */
+static void sprite_constants(float x, float y, float alpha, float off_x) {
+    matrix(SC.data0, x, y, 1, 1);
+    for (int k = 16; k < 28; k++) SC.data0[k] = 0;
+    SC.data0[16] = 0.9f, SC.data0[17] = 0.8f, SC.data0[18] = 1, SC.data0[19] = alpha;
+    SC.data0[20] = off_x;
+    constants_of(&SC.cb0, SC.data0, 7, 0);
+}
+
+static void sprite(bs_vb *vb, gtex *t, const gsampler *s, float x, float y, float alpha,
+                   float off_x) {
+    use(&SC.prog[BS_GUI_SPRITE]);
+    set_vb(vb);
+    set_tex(t, s);
+    sprite_constants(x, y, alpha, off_x);
+    set_blend(&blend_normal);
+    topology(vb == SC.tile_vb ? GL_TRIANGLES : GL_TRIANGLE_STRIP);
+    draw(vb->capacity);
+}
+
+static void bar(float x, float y, float state) {
+    use(&SC.prog[BS_GUI_BAR]);
+    set_vb(SC.bar_vb);
+    set_tex(&SC.bar, &smp_near);
+    set_tex(&SC.empty, &smp_near1);
+    matrix(SC.data0, x, y, 1, 1);
+    for (int k = 16; k < 28; k++) SC.data0[k] = k < 24 ? 1 : 0;
+    SC.data0[17] = 0.7f;
+    SC.data0[24] = state;
+    constants_of(&SC.cb0, SC.data0, 7, 0);
+    set_blend(&blend_normal);
+    topology(GL_TRIANGLE_STRIP);
+    draw(4);
+}
+
+static void flag(float x, float y, int design) {
+    use(&SC.prog[BS_GUI_FLAG]);
+    set_vb(SC.flag_vb);
+    gtex *t[4] = { &SC.frame, &SC.mask, &SC.symbol[design], &SC.back[design] };
+    const gsampler *s[4] = { &smp_flag[0], &smp_flag[1], &smp_flag[2], &smp_flag[3] };
+    T(void (*)(void *, uint32_t, gtex **, uint32_t, uint32_t, const gsampler **), 0xbe8)
+        (CTX, 4, t, 1, 0, s);
+    matrix(SC.data0, x, y, 1, 1);
+    float *c = SC.data0;
+    memset(c + 16, 0, 48 * sizeof *c);
+    c[16] = c[17] = c[18] = c[19] = 1;
+    c[26] = c[27] = 5 / 30.f;                               /* SymbolPos */
+    for (int k = 28; k < 40; k++)
+        c[k] = (k & 3) == 3 ? 1 : 0.15f * (float)((k + design * 3) % 7);
+    c[44] = c[45] = 20 / 30.f;                              /* SymbolSize */
+    c[46] = c[47] = 1 / 30.f;                               /* BGPos */
+    c[48] = c[49] = 28 / 30.f;
+    c[50] = c[51] = 1 / 30.f;                               /* mask */
+    c[52] = c[53] = 28 / 30.f;
+    constants_of(&SC.cb0, SC.data0, 14, 0);
+    set_blend(&blend_normal);
+    topology(GL_TRIANGLE_STRIP);
+    draw(4);
+}
+
+static void glyph_quad(text_vertex *q, float x, float w, float h, float u, float v) {
+    const text_vertex a[4] = {
+        { { x, 0, 0 }, { u, v }, { 255, 240, 200, 255 } },
+        { { x + w, 0, 0 }, { u + w / 128, v }, { 255, 200, 240, 255 } },
+        { { x, h, 0 }, { u, v + h / 128 }, { 200, 240, 255, 230 } },
+        { { x + w, h, 0 }, { u + w / 128, v + h / 128 }, { 255, 255, 255, 255 } },
+    };
+    static const int order[6] = { 0, 1, 2, 2, 1, 3 };
+    for (int k = 0; k < 6; k++) q[k] = a[order[k]];
+}
+
+static void text_constants(float x, float y, float add) {
+    matrix(SC.data1, x, y, 1, 1);
+    SC.data1[16] = 1, SC.data1[17] = 0.9f, SC.data1[18] = 0.95f, SC.data1[19] = 1;
+    constants_of(&SC.cb1, SC.data1, 5, 1);
+    const float color_add[4] = { add, add, add, 0 };
+    constants_of(&SC.cb0, color_add, 1, 0);
+}
+
+/* As the engine's text path: upload, then draw from the start of the buffer. */
+static void text(gprog *p, bs_vb *vb, gtex *t, float x, float y, int chars, float add) {
+    text_vertex q[8 * 6];
+    for (int i = 0; i < chars; i++)
+        glyph_quad(q + 6 * i, (float)(i * 9), 8, 12, (float)rnd(14) / 16, (float)rnd(14) / 16);
+    upload(vb, q, chars * 6);
+    use(p);
+    set_vb(vb);
+    set_tex(t, &smp_wrap);
+    text_constants(x, y, add);
+    set_blend(&blend_text);
+    topology(GL_TRIANGLES);
+    draw(chars * 6);
+}
+
+static void gui_list_scene(void) {
+    set_raster(&raster_gui);
+    for (int i = 0; i < PLATES; i++) {
+        const float x = (float)(40 + rnd(420)), y = (float)(20 + rnd(360));
+        sprite(SC.tile_vb, &SC.tile, &smp_linear, x, y, 0.8f, 0);
+        for (int b = 0; b < 3; b++)
+            bar(x + 10, y + 3 + 6 * (float)b, (float)rnd(81) / 80);
+        sprite(SC.strip_vb, &SC.strip, &smp_linear, x - 20, y + 2, 1, (float)rnd(20) / 20);
+        flag(x + 70, y + 18, (int)rnd(3));
+        text(&SC.prog[BS_GUI_TEXT], SC.text_vb, &SC.font, x + 8, y + 22, 1 + (int)rnd(6),
+             rnd(2) ? 0.25f : 0);
+        text(&SC.prog[BS_GUI_TEXT], SC.dyn_vb, &SC.inline_icon, x + 66, y + 4, 1, 0);
+
+        if (i % 5 == 2) {                   /* a blend change ends the batch */
+            use(&SC.prog[BS_GUI_SPRITE]);
+            set_vb(SC.icon_vb);
+            set_tex(&SC.icon, &smp_linear);
+            sprite_constants(x + 30, y, 0.5f, 0);
+            set_blend(&blend_add);
+            topology(GL_TRIANGLE_STRIP);
+            draw(0);                        /* count <= 0: the whole buffer */
+        }
+        if (i % 7 == 3) {                   /* clipped list elements */
+            set_raster(&raster_clip);
+            set_scissor((int)x - 25, (int)y - 5, (int)x + 30, (int)y + 40);
+            sprite(SC.icon_vb, &SC.icon, &smp_linear, x, y, 1, 0);          /* inside */
+            sprite(SC.icon_vb, &SC.icon, &smp_linear, x + 40, y, 1, 0);     /* outside */
+            sprite(SC.icon_vb, &SC.icon, &smp_linear, x + 20, y, 1, 0);     /* cut */
+            SC.expect_dropped++;
+            SC.expect_partial++;
+            set_raster(&raster_gui);
+        }
+        if (i == 8) {                       /* unknown shader on the text VB */
+            text(&SC.other_text, SC.text_vb, &SC.font, x, y + 30, 5, 0);
+            SC.expect_unsupported++;
+            /* The same state again, through draw-elements' slot. */
+            T(void (*)(void *, int32_t, int32_t), 0xa70)(CTX, 12, 0);
+        }
+        if (i == 11)                        /* more textures than units */
+            for (int k = 0; k < 20; k++)
+                sprite(SC.icon_vb, &SC.many[k], &smp_linear, (float)(20 + 29 * k), 440, 1, 0);
+        if (i == 13) {                      /* one texture, two samplers */
+            sprite(SC.icon_vb, &SC.icon, &smp_linear, x, y, 1, 0);
+            sprite(SC.icon_vb, &SC.icon, &smp_near, x + 9, y + 9, 1, 0);
+        }
+        if (i == 16) {
+            sprite(SC.icon_vb, &SC.icon, &smp_linear, x, y, 1, 0);      /* pending */
+            call_probe();
+            if (SC.threads) {
+                pthread_t other;
+                pthread_create(&other, NULL, probe_thread, NULL);
+                pthread_join(other, NULL);
+            }
+        }
+        if (i == 19) {                      /* a backend function that resets state */
+            reset_blend = &blend_add;
+            T(void (*)(void *), 0xa00)(CTX);
+            use(&SC.prog[BS_GUI_SPRITE]);
+            set_vb(SC.icon_vb);
+            set_tex(&SC.icon, &smp_linear);
+            sprite_constants(x, y, 0.6f, 0);
+            topology(GL_TRIANGLE_STRIP);
+            draw(4);                        /* with the reset's blend */
+        }
+        if (i == 21) {                      /* a texture destroyed mid-list */
+            static gtex doomed;
+            doomed = (gtex){ .name = SC.tile.name };
+            gtex *t = &doomed;
+            const gsampler *none = NULL;
+            T(void (*)(void *, uint32_t, gtex **, uint32_t, uint32_t, const gsampler **), 0xbe8)
+                (CTX, 1, &t, 1, 5, &none);
+            T(void (*)(gtex *), 0xbd8)(&doomed);
+            sprite(SC.icon_vb, &SC.icon, &smp_linear, x, y, 0.7f, 0);
+            call_probe();                   /* applies the recorded state again */
+        }
+        if (i == 22) {                      /* a buffer made and freed mid-list */
+            const sprite_vertex q[4] = { { { 0, 16, 0 }, { 0, 1 } }, { { 0, 0, 0 }, { 0, 0 } },
+                                         { { 16, 16, 0 }, { 1, 1 } }, { { 16, 0, 0 }, { 1, 0 } } };
+            bs_vb *tmp = T(bs_gui_vbnew_fn, 0xae8)(CTX, q, 4, 20);
+            sprite(tmp, &SC.tile, &smp_linear, x + 50, y + 30, 1, 0);
+            T(bs_gui_vbdel_fn, 0xaf0)(tmp);
+        }
+    }
+    text(&SC.prog[BS_GUI_TEXT], SC.text_vb, &SC.font, 300, 455, 6, 0);
+}
+
+/* One frame: the state the GUI pass sets, the list, then a draw that relies on
+ * what the list left behind. */
+static void gui_frame(bool bracket, uint8_t *pixels) {
+    seed = 99;
+    SC.draws = SC.expect_unsupported = SC.expect_dropped = SC.expect_partial = 0;
+    memset(gS + 0x70, 0, 8);
+    memset(gS + 0x128, 0, 32);
+    glUseProgram(0);
+    glScissor(0, 0, GUI_W, GUI_H);
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(0.1f, 0.2f, 0.3f, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    set_depth(&depth_off);
+    set_raster(&raster_gui);
+    set_blend(&blend_normal);
+    if (bracket) bs_gui_batch_begin(NULL);
+    gui_list_scene();
+    if (bracket) bs_gui_batch_end();
+    text_constants(200, 420, 0.1f);
+    T(void (*)(void *, int32_t, int32_t), 0xa68)(CTX, 36, 0);
+    glReadPixels(0, 0, GUI_W, GUI_H, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+}
+
+static void compare(const char *what, const uint8_t *a, const uint8_t *b) {
+    int worst = 0;
+    long differ = 0, drawn = 0;
+    for (long i = 0; i < (long)GUI_W * GUI_H; i++) {
+        int d = 0;
+        for (int k = 0; k < 3; k++) {
+            const int e = abs(a[4 * i + k] - b[4 * i + k]);
+            if (e > d) d = e;
+        }
+        if (d > worst) worst = d;
+        differ += d > 0;
+        drawn += a[4 * i] != a[0] || a[4 * i + 1] != a[1];
+    }
+    printf("gui_batch %s: max channel difference %d, %ld of %d pixels differ (%ld drawn)\n",
+           what, worst, differ, GUI_W * GUI_H, drawn);
+    CHECK(worst <= 1 && drawn > GUI_W * GUI_H / 8);
+}
+
+static void gui_log(const char *line) { printf("  %s\n", line); }
+
+static void gui_setup(void) {
+    fake = calloc(1, FAKE_BYTES);
+    gtable = (void **)(void *)(fake + 0x35d29d8);
+    static const struct { unsigned off; void *fn; } slots[] = {
+        { 0xa00, (void *)engine_reset }, { 0xa58, (void *)engine_topology },
+        { 0xa68, (void *)engine_draw }, { 0xa70, (void *)engine_draw },
+        { 0xad0, (void *)engine_program }, { 0xae8, (void *)bs_gui_vb_create },
+        { 0xaf0, (void *)bs_gui_vb_destroy }, { 0xb00, (void *)bs_gl_vbup },
+        { 0xb08, (void *)engine_vbbind }, { 0xb48, (void *)engine_cb_bind },
+        { 0xb50, (void *)engine_cb_fill }, { 0xb68, (void *)engine_blend },
+        { 0xb88, (void *)engine_depth }, { 0xba8, (void *)engine_raster },
+        { 0xbd8, (void *)engine_texdel }, { 0xbe8, (void *)engine_textures },
+        { 0xc40, (void *)engine_scissor },
+        { 0xc98, (void *)engine_probe },
+    };
+    for (unsigned i = 0; i < sizeof slots / sizeof *slots; i++)
+        gtable[SLOT(slots[i].off)] = slots[i].fn;
+    bs_gui_vbnew_orig = engine_vbnew;
+    bs_gui_vbdel_orig = engine_vbdel;
+    bs_gl_vbup_orig = engine_vbup;
+    bs_gl_vbup_config(fake, false, false, false);
+    bs_gui_batch_set_log(gui_log);
+
+    static gtex white;
+    gui_texture(&white, 2, 2, false);
+    static const graster r0 = { GL_BACK, 0, GL_CW, 0, 1, { 0 } };
+    FIELD(const gblend *, 0x80) = &blend_normal;
+    FIELD(const gdepth *, 0x88) = &depth_off;
+    FIELD(const graster *, 0x90) = &r0;
+    FIELD(gtex *, 0x98) = &white;
+    FIELD(int32_t, 0xac) = GUI_H;
+
+    static float u0[64], u1[64];
+    SC.cb0 = (gcb){ .data = u0 };
+    SC.cb1 = (gcb){ .data = u1 };
+
+    seed = 7;
+    gui_texture(&SC.tile, 64, 64, false);
+    gui_texture(&SC.icon, 28, 28, false);
+    gui_texture(&SC.strip, 560, 28, false);
+    gui_texture(&SC.font, 128, 128, false);
+    gui_texture(&SC.inline_icon, 64, 64, false);
+    gui_texture(&SC.bar, 80, 12, false);
+    gui_texture(&SC.empty, 80, 4, false);
+    gui_texture(&SC.frame, 64, 64, true);
+    gui_texture(&SC.mask, 64, 64, true);
+    for (int i = 0; i < 3; i++) {
+        gui_texture(&SC.symbol[i], 64, 64, true);
+        gui_texture(&SC.back[i], 64, 64, true);
+    }
+    for (int i = 0; i < 20; i++) gui_texture(&SC.many[i], 16, 16, false);
+
+#define QUAD(w, h, us, vs) { { { 0, h, 0 }, { 0, vs } }, { { 0, 0, 0 }, { 0, 0 } },  \
+                             { { w, h, 0 }, { us, vs } }, { { w, 0, 0 }, { us, 0 } } }
+    const sprite_vertex icon[4] = QUAD(28, 28, 1, 1), strip[4] = QUAD(28, 28, 1.f / 20, 1),
+                        health[4] = QUAD(80, 4, 1, 1), banner[4] = QUAD(30, 30, 1, 1);
+    sprite_vertex tile[54];
+    const float xs[4] = { 0, 5, 99, 104 }, ys[4] = { 0, 4, 30, 34 },
+                us[4] = { 0, 0.1f, 0.9f, 1 };
+    for (int a = 0, n = 0; a < 3; a++)
+        for (int b = 0; b < 3; b++) {
+            const sprite_vertex c[4] = {
+                { { xs[a], ys[b], 0 }, { us[a], us[b] } },
+                { { xs[a + 1], ys[b], 0 }, { us[a + 1], us[b] } },
+                { { xs[a], ys[b + 1], 0 }, { us[a], us[b + 1] } },
+                { { xs[a + 1], ys[b + 1], 0 }, { us[a + 1], us[b + 1] } } };
+            static const int order[6] = { 0, 1, 2, 2, 1, 3 };
+            for (int k = 0; k < 6; k++) tile[n++] = c[order[k]];
+        }
+    SC.tile_vb = T(bs_gui_vbnew_fn, 0xae8)(CTX, tile, 54, 20);
+    SC.icon_vb = T(bs_gui_vbnew_fn, 0xae8)(CTX, icon, 4, 20);
+    SC.strip_vb = T(bs_gui_vbnew_fn, 0xae8)(CTX, strip, 4, 20);
+    SC.bar_vb = T(bs_gui_vbnew_fn, 0xae8)(CTX, health, 4, 20);
+    SC.flag_vb = T(bs_gui_vbnew_fn, 0xae8)(CTX, banner, 4, 20);
+}
+
+static void gui_variant(const char *name, const game_bodies *game, uint8_t *a, uint8_t *b) {
+    bs_gui_batch_test_setup(fake, engine_bind_tex, (uintptr_t)engine_reset,
+                            (uintptr_t)engine_reset + 128, BS_GUI_BATCH);
+    static char src[2][16384];
+    for (int k = 0; k < BS_GUI_KINDS; k++) {
+        for (int s = 0; s < 2; s++) {
+            const char *helpers = game && game->helpers[k][s] ? game->helpers[k][s] : "";
+            snprintf(src[s], sizeof src[s], TEMPLATE[k][s], helpers,
+                     game ? game->body[k][s] : OWN_BODY[k][s]);
+        }
+        gui_program(&SC.prog[k], k, src[0], src[1]);
+        if (!game)
+            bs_gui_batch_test_hashes(k, bs_gui_batch_body_hash(src[0]),
+                                     bs_gui_batch_body_hash(src[1]));
+        if (k == BS_GUI_TEXT) {             /* a text shader we do not know */
+            snprintf(src[1], sizeof src[1], TEMPLATE[k][1], "",
+                     "{ return tex2D(SimpleTexture, v.vTexCoord).bgra * v.vColor; }");
+            gui_program(&SC.other_text, k, src[0], src[1]);
+        }
+    }
+    /* Fresh buffers per variant: the text VB is the shared one. */
+    SC.text_vb = T(bs_gui_vbnew_fn, 0xae8)(CTX, NULL, 8 * 6, 24);
+    SC.dyn_vb = T(bs_gui_vbnew_fn, 0xae8)(CTX, NULL, 6, 24);
+    memcpy(fake + 0x3602050, &SC.text_vb, sizeof SC.text_vb);
+
+    bs_gui_stats before, after;
+    SC.threads = true;
+    probe_ok = reset_applied = dead_binds = 0;
+    gui_frame(false, a);
+    CHECK(probe_ok == 3 && reset_applied == 1 && !dead_binds);
+    const gprog *end_program = FIELD(gprog *, 0x70);
+    uint8_t end_blend[36];
+    memcpy(end_blend, gS + 0x0c, sizeof end_blend);
+    void *table_before[92];
+    memcpy(table_before, gtable, sizeof table_before);
+
+    for (int frame = 0; frame < 2; frame++) {   /* cold, then cached */
+        bs_gui_batch_get_stats(&before);
+        probe_ok = reset_applied = 0;
+        const unsigned chunks = vbup_chunks;
+        gui_frame(true, b);
+        bs_gui_batch_get_stats(&after);
+        compare(name, a, b);
+        CHECK(probe_ok == 3 && reset_applied == 1 && !dead_binds);
+        CHECK(!memcmp(table_before, gtable, sizeof table_before));
+        CHECK(FIELD(gprog *, 0x70) == end_program && !memcmp(end_blend, gS + 0x0c, 36));
+        GLint current = -1;
+        glGetIntegerv(GL_CURRENT_PROGRAM, &current);
+        CHECK(end_program && (GLuint)current == end_program->name);
+        /* Shared text uploads are deferred; only the other stride-24 buffer
+         * reaches the engine. */
+        CHECK(vbup_chunks - chunks == PLATES);
+        CHECK(after.draws_in - before.draws_in == SC.draws);
+        CHECK(after.unsupported - before.unsupported == SC.expect_unsupported);
+        CHECK(after.dropped_scissor - before.dropped_scissor == SC.expect_dropped);
+        CHECK(after.partial_scissor - before.partial_scissor == SC.expect_partial);
+        CHECK(after.deferred_uploads - before.deferred_uploads == PLATES + 2);
+        CHECK(after.stale_uploads > before.stale_uploads);
+        CHECK(after.unknown_progs - before.unknown_progs == (frame ? 0u : 1u));
+        CHECK(after.gl_errors == 0 && after.frames - before.frames == 1);
+        CHECK((after.draws_out - before.draws_out) * 5 < SC.draws);
+        printf("gui_batch %s: draws_in=%u draws_out=%llu batches=%llu\n", name, SC.draws,
+               (unsigned long long)(after.draws_out - before.draws_out),
+               (unsigned long long)(after.batches - before.batches));
+    }
+    CHECK(glGetError() == GL_NO_ERROR);
+
+    bs_gui_batch_test_setup(fake, engine_bind_tex, (uintptr_t)engine_reset,
+                            (uintptr_t)engine_reset + 128, BS_GUI_RECORD_ONLY);
+    if (!game)
+        for (int k = 0; k < BS_GUI_KINDS; k++) {
+            /* test_setup restores the game's hashes. */
+            GLuint ids[2];
+            GLsizei n = 0;
+            glGetAttachedShaders(SC.prog[k].name, 2, &n, ids);
+            uint64_t h[2] = { 0, 0 };
+            for (int i = 0; i < n; i++) {
+                GLint type = 0;
+                glGetShaderiv(ids[i], GL_SHADER_TYPE, &type);
+                glGetShaderSource(ids[i], sizeof src[0], NULL, src[0]);
+                h[type == GL_FRAGMENT_SHADER] = bs_gui_batch_body_hash(src[0]);
+            }
+            bs_gui_batch_test_hashes(k, h[0], h[1]);
+        }
+    bs_gui_batch_get_stats(&before);
+    const unsigned chunks = vbup_chunks;
+    gui_frame(true, b);
+    bs_gui_batch_get_stats(&after);
+    compare("record only", a, b);
+    CHECK(after.draws_out - before.draws_out == SC.draws);
+    CHECK(after.would_batch - before.would_batch ==
+          SC.draws - SC.expect_unsupported - SC.expect_dropped - SC.expect_partial);
+    CHECK(after.deferred_uploads == before.deferred_uploads);
+    CHECK(vbup_chunks - chunks == 2 * PLATES + 2);
+    CHECK(!memcmp(table_before, gtable, sizeof table_before));
+    CHECK(glGetError() == GL_NO_ERROR);
+    bs_gui_batch_print_stats("test");
+
+    T(bs_gui_vbdel_fn, 0xaf0)(SC.text_vb);
+    T(bs_gui_vbdel_fn, 0xaf0)(SC.dyn_vb);
+}
+
+static void test_gui_batch(void) {
+    GLuint tex, fbo;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GUI_W, GUI_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glGenFramebuffersEXT(1, &fbo);
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, fbo);
+    glFramebufferTexture2DEXT(GL_FRAMEBUFFER_EXT, GL_COLOR_ATTACHMENT0_EXT, GL_TEXTURE_2D,
+                              tex, 0);
+    CHECK(glCheckFramebufferStatusEXT(GL_FRAMEBUFFER_EXT) == GL_FRAMEBUFFER_COMPLETE_EXT);
+    glViewport(0, 0, GUI_W, GUI_H);
+    CHECK(!bs_gui_batch_is_active());
+
+    gui_setup();
+    uint8_t *a = malloc(GUI_W * GUI_H * 4), *b = malloc(GUI_W * GUI_H * 4);
+    gui_variant("own shaders", NULL, a, b);
+    game_bodies game;
+    if (load_game(&game)) gui_variant("game shaders", &game, a, b);
+    else printf("gui_batch: Stellaris gfx/FX not found, game shader bodies not checked\n");
+    bs_gui_batch_test_setup(fake, engine_bind_tex, 0, 0, BS_GUI_OFF);
+    bs_gl_vbup_config(NULL, false, false, false);
+    free(a);
+    free(b);
+    glBindFramebufferEXT(GL_FRAMEBUFFER_EXT, 0);
+    glDeleteFramebuffersEXT(1, &fbo);
+    glDeleteTextures(1, &tex);
+}
+
 /* ---- W4 and the hooked prologues ----------------------------------------- */
 
 static int attr_value;
@@ -399,6 +1427,7 @@ int main(void) {
     test_intervals();
     test_tex_rotate();
     test_glyph();
+    test_gui_batch();
     CGLSetCurrentContext(NULL);
     CGLDestroyContext(context);
     CGLDestroyPixelFormat(format);

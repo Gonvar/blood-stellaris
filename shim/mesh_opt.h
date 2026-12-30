@@ -43,6 +43,9 @@ typedef void (*bs_mesh_log_fn)(const char *line);
 void bs_mesh_setup(const bs_image_info *img, bs_mesh_log_fn log);
 void bs_mesh_counts(unsigned *requested, unsigned *installed);
 void bs_mesh_log_stats(const char *why);
+/* cot(fovy/2) * viewport height from the last usable camera (main thread);
+ * 0 until a queue has been measured (LOD, census or draw cap). */
+float bs_mesh_px_per_ratio(void);
 
 /* ---- internals, exposed for the unit tests ------------------------------- */
 

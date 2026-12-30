@@ -309,7 +309,7 @@ static bs_hook_status commit(bs_hook *h, const uint32_t *patch, size_t len) {
     memcpy(h->patched, patch, len);
     bs_hook_status rc = patch_code(h->target, h->patched, len);
     if (rc != BS_HOOK_OK) {
-        free_stub(h->stub);
+        if (h->stub) free_stub(h->stub);
         h->stub = NULL;
         return rc;
     }
@@ -398,7 +398,39 @@ bs_hook_status bs_hook_install_call(bs_hook *h, void *bl_site, void *replacement
     return commit(h, &patch, 4);
 }
 
-bs_hook_status bs_patch_words(uint32_t *dst, const uint32_t *words, size_t n,
+bs_hook_status bs_hook_install_bl_insn(bs_hook *h, void *site, uint32_t expected_word,
+                                       void *target) {
+    memset(h, 0, sizeof *h);
+    if (!site || !target || ((uintptr_t)site & 3) || ((uintptr_t)target & 3))
+        return BS_HOOK_E_ARG;
+    if (*(const uint32_t *)site != expected_word) return BS_HOOK_E_STATE;
+
+    const uintptr_t at = (uintptr_t)site;
+    uintptr_t dst = (uintptr_t)target;
+    if (!reachable(at, dst)) {
+        uint32_t *veneer = alloc_stub(at);
+        if (!veneer) return BS_HOOK_E_NOMEM;
+        const int64_t d = (int64_t)((uintptr_t)veneer - at);
+        if (d < -BRANCH_RANGE || d >= BRANCH_RANGE) {
+            free_stub(veneer);
+            return BS_HOOK_E_NOMEM;
+        }
+        quad_jump(veneer, target);
+        if (!seal_stub(veneer, 16)) {
+            free_stub(veneer);
+            return BS_HOOK_E_PROTECT;
+        }
+        h->stub = veneer;
+        dst = (uintptr_t)veneer;
+    }
+
+    h->kind = BS_HOOK_CALLSITE;
+    h->target = site;
+    const uint32_t patch = enc_b(at, dst, true);
+    return commit(h, &patch, 4);
+}
+
+bs_hook_status bs_patch_words(uint32_t *dst,const uint32_t *words, size_t n,
                               uintptr_t code_start, uintptr_t code_end) {
     if (!dst || !words || !n || n * 4 > PATCH_MAX_BYTES || ((uintptr_t)dst & 3))
         return BS_HOOK_E_ARG;

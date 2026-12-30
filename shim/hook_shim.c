@@ -29,6 +29,9 @@
  *                    GPU profiler and the GL -> Metal fixes, see gl_opt.h
  *   BS_MESH_SORT, BS_MESH_LOD, BS_MESH_CENSUS, ...
  *                    opaque mesh queue, see mesh_opt.h
+ *   BS_GUI_BATCH     GUI draw batcher, see gui_batch.h
+ *   BS_GFX_SCAN_TICK, BS_LOCATOR_MEMO, BS_ENTITY_ENSURE_TICK, BS_SHIP_HALF_RATE
+ *                    3D graphics update, see gfx_opt.h
  */
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -45,7 +48,9 @@
 #include <unistd.h>
 
 #include "arm64_hook.h"
+#include "gfx_opt.h"
 #include "gl_opt.h"
+#include "gui_batch.h"
 #include "mesh_opt.h"
 #include "perf.h"
 #include "play.h"
@@ -211,12 +216,19 @@ static void cool_down(uint64_t ns) {
 
 static void perf_log(const char *line) { logf_("%s", line); }
 
+/* gfx_opt.h; stays 0 unless a perf patch installed the tick hook. */
+uint64_t bs_perf_sim_ticks(void) {
+    return atomic_load_explicit(&bs_sim_tick, memory_order_relaxed);
+}
+
 static void log_stats(const char *why) {
     static const char *const modes[] = { "off", "probe", "active" };
     bs_perf_log_stats(why);
     bs_play_log_stats(why);
     bs_gl_log_stats(why);
     bs_mesh_log_stats(why);
+    bs_gui_batch_print_stats(why);
+    bs_gfx_opt_print_stats(why);
     for (unsigned i = 0; i < G.nslots; i++) {
         hook_slot *s = &G.slots[i];
         if (!s->hook.installed) continue;
@@ -756,6 +768,12 @@ static void setup(void) {
     bs_mesh_setup(&perf_img, perf_log);
     bs_mesh_counts(&requested, &installed);
     G.armed |= installed > 0;
+    if (bs_gui_batch_init((uintptr_t)perf_img.base) > 0)
+        G.armed = true;
+    bs_gfx_opt_set_log(perf_log);
+    bs_gfx_opt_init(perf_img.base);
+    bs_gfx_opt_counts(&requested, &installed);
+    G.armed |= installed > 0;
 
     const char *offsets = getenv("BS_HOOK_OFFSET");
     if (offsets && *offsets) {
@@ -796,13 +814,16 @@ static void shim_init(void) {
         bs_gl_counts(&gl_requested, &gl_installed);
         unsigned mesh_requested, mesh_installed;
         bs_mesh_counts(&mesh_requested, &mesh_installed);
+        unsigned gfx_requested, gfx_installed;
+        bs_gfx_opt_counts(&gfx_requested, &gfx_installed);
         logf_("dry run: %u/%u hooks installed, %u/%u perf patches, %u/%u play patches, "
-              "%u/%u gl patches, %u/%u mesh patches; exiting before main()", ok,
+              "%u/%u gl patches, %u/%u mesh patches, %u/%u gfx patches; exiting before main()", ok,
               G.nslots, installed, requested, play_installed, play_requested,
-              gl_installed, gl_requested, mesh_installed, mesh_requested);
+              gl_installed, gl_requested, mesh_installed, mesh_requested, gfx_installed,
+              gfx_requested);
         _exit(G.nslots && ok == G.nslots && installed == requested &&
               play_installed == play_requested && gl_installed == gl_requested &&
-              mesh_installed == mesh_requested ? 0 : 3);
+              mesh_installed == mesh_requested && gfx_installed == gfx_requested ? 0 : 3);
     }
 }
 

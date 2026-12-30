@@ -67,6 +67,15 @@ bs_hook_status bs_hook_install_call(bs_hook *h, void *bl_site, void *replacement
                                     void **original_out);
 
 /*
+ * Replace the one instruction at `site` with `bl target`, only if it currently
+ * equals `expected_word` (else BS_HOOK_E_STATE). The instruction is dropped,
+ * not relocated: `target` must do its job. A target out of BL range is reached
+ * through a near veneer, which clobbers x16. LR must be dead or saved at `site`.
+ */
+bs_hook_status bs_hook_install_bl_insn(bs_hook *h, void *site, uint32_t expected_word,
+                                       void *target);
+
+/*
  * Overwrite up to 16 instructions in place (the caller has verified the old
  * ones). Refuses if a branch from outside the range lands inside it.
  */

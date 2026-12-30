@@ -68,6 +68,7 @@ static struct {
     uint64_t prep_ticks, prep_max;
     uint64_t px_hist[PX_BINS], ratio_hist[PX_BINS];
     bool camera_logged;
+    float px_per_ratio;             /* last usable one */
 } M;
 
 /*
@@ -171,6 +172,7 @@ static bool read_camera(const void *cam, const void *gfx, camera *c) {
     const char *source;
     const float height = viewport_height(gfx, &source);
     c->px_per_ratio = cot > 0.2f && cot < 50.0f ? cot * height : 0.0f;
+    if (c->px_per_ratio > 0.0f) M.px_per_ratio = c->px_per_ratio;
     if (!M.camera_logged) {
         M.camera_logged = true;
         log_camera(p, gfx, c, cot, height, source);
@@ -499,6 +501,7 @@ uint64_t bs_mesh_run(bs_mesh_queue *q, bs_mesh_render_fn orig, void *gfx,
     return ret;
 }
 
+float bs_mesh_px_per_ratio(void) { return M.px_per_ratio; }
 void bs_mesh_config(const bs_mesh_cfg *cfg) { M.cfg = *cfg; }
 void bs_mesh_get_stats(bs_mesh_stats *out) { *out = M.s; }
 

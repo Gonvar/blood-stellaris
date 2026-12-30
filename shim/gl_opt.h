@@ -21,6 +21,8 @@
  *   BS_EMITTER_GUARD  1 = before each particle draw, drop queued emitters that
  *                     are no longer live emitter objects (crash guard)
  *   BS_MTL_PROFILE    1 = Metal GPU profiler and GUI draw counter (mtl_prof.h)
+ *   BS_GUI_BATCH      1 = bracket the GUI list for the batcher and mirror
+ *                     vertex uploads to it (gui_batch.h)
  *   BS_TEX_ROTATE     1 = upload the two light textures into four names in turn
  *                     (+0x29ea964); with the profiler alone the hook only times
  *   BS_GLYPH_PBO      1 = upload new glyphs through a PBO (+0x29eaa34)
