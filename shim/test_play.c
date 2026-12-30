@@ -498,7 +498,7 @@ static void test_stutter_guard(void) {
     bs_tick_orig = sg_tick;
     uint64_t armed, mid, saved;
 
-    sg_start(NULL, "0", 4000 * HZ);             /* on by default, 18 ms */
+    sg_start(NULL, "0", 4000 * HZ);             /* on by default, 14 ms */
     for (int i = 0; i < 5; i++) sg_run(4, 5, false);
     bs_play_guard_counts(&armed, &mid, &saved);
     CHECK(SG.tpt_inside == 1 && sg_tpt == 16 && !bs_share_active);
@@ -507,7 +507,7 @@ static void test_stutter_guard(void) {
     bs_gov_before_turn(idler, 4000 * HZ + 200 * MS);    /* drop those ticks */
     const uint64_t took = sg_run(60, 10, false);
     bs_play_guard_counts(&armed, &mid, &saved);
-    CHECK(mid >= 2 && mid <= 1 + took / (18 * MS) && saved == 1 && sg_tpt == 16);
+    CHECK(mid >= 2 && mid <= 1 + took / (14 * MS) && saved == 1 && sg_tpt == 16);
     CHECK(SG.yes == mid);
     /* The frames (15 ms each with the pump's own work) are not tick cost. */
     bs_gov_before_turn(idler, 4000 * HZ + 400 * MS);
@@ -515,7 +515,7 @@ static void test_stutter_guard(void) {
 
     const uint64_t rejected = sg_run(60, 10, true);     /* no storm */
     bs_play_guard_counts(&armed, &mid, &saved);
-    CHECK(SG.yes >= 1 && SG.yes <= 1 + rejected / (18 * MS) && saved == 1);
+    CHECK(SG.yes >= 1 && SG.yes <= 1 + rejected / (14 * MS) && saved == 1);
 
     set_state(4, 1, 0);                         /* paused: not armed */
     bs_gov_before_turn(idler, 4000 * HZ + 500 * MS);
@@ -531,10 +531,27 @@ static void test_stutter_guard(void) {
     CHECK(SG.tpt_inside == 16 && armed == 0 && mid == 0);
     bs_play_shutdown();
 
-    sg_start(NULL, "0.25", 4200 * HZ);          /* sim share replaces it */
-    sg_run(1, 1, false);
+    sg_start(NULL, "0.25", 4200 * HZ);          /* --play60-max is covered too */
+    const uint64_t long_took = sg_run(60, 5, false);    /* average tick fits */
     bs_play_guard_counts(&armed, &mid, &saved);
-    CHECK(SG.tpt_inside == 16 && armed == 0);
+    CHECK(SG.tpt_inside == 1 && sg_tpt == 16 && armed == 1 && mid >= 2 && saved == 1);
+    CHECK(mid <= 1 + long_took / (14 * MS));
+    sg_run(30, 5, false);                       /* now heavy: the share path */
+    uint64_t armed_share;
+    bs_play_guard_counts(&armed_share, &mid, &saved);
+    CHECK(armed_share == armed && SG.tpt_inside == 1 && SG.yes >= 1 && sg_tpt == 16);
+    bs_play_shutdown();
+
+    sg_start(NULL, "0", 4300 * HZ);             /* known heavy: ask early */
+    bs_play_test_tick_costs(20 * MS, 20 * MS, 20 * MS);
+    sg_run(13, 5, false);                       /* shorter than the 14 ms guard */
+    CHECK(SG.yes == 1);                         /* 16.7 - 5 ms */
+    bs_play_shutdown();
+
+    sg_start(NULL, "0", 4350 * HZ);
+    bs_play_test_tick_costs(20 * MS, 20 * MS, 20 * MS);
+    const uint64_t refused = sg_run(60, 5, true);       /* and no storm */
+    CHECK(SG.yes >= 1 && SG.yes <= 1 + refused / (HZ / 60));
     bs_play_shutdown();
 
     unsetenv("BS_TARGET_FPS");
@@ -544,6 +561,265 @@ static void test_stutter_guard(void) {
     bs_play_config();
     bs_tick_enter_hook = NULL;
     bs_tick_exit_hook = NULL;
+}
+
+/* ---- phase 8A ------------------------------------------------------------- */
+
+static void test_hitches(void) {
+    static bs_fps m;
+    bs_fps_init(&m, HZ);
+    uint64_t t = 1;
+    bs_fps_frame(&m, t);
+    bs_fps_frame(&m, t += 25 * MS);             /* not over the limit */
+    for (int i = 0; i < 20; i++) {              /* 30..68 ms, out of order */
+        const bs_hitch h = { .ticks_run = (uint32_t)i, .had_daily = true };
+        bs_fps_frame_ctx(&m, t += (uint64_t)(30 + 2 * ((i * 7) % 20)) * MS, &h);
+    }
+    const bs_hitch save = { .had_autosave = true, .had_monthly = true, .ticks_run = 12 };
+    bs_fps_frame_ctx(&m, t += 400 * MS, &save);
+    CHECK(m.over25 == 21 && m.over50 == 10 && NEAR(m.max_ms, 400));
+    CHECK(m.n_top == BS_HITCH_TOP);
+    for (uint32_t i = 1; i < m.n_top; i++) CHECK(m.top[i - 1].frame_ms >= m.top[i].frame_ms);
+    CHECK(m.top[0].had_autosave && m.top[0].ticks_run == 12);
+    CHECK(NEAR(m.top[1].frame_ms, 68) && NEAR(m.top[15].frame_ms, 40));
+    char buf[512];
+    bs_fps_format_hitches(&m, "exit", buf, sizeof buf);
+    CHECK(strstr(buf, "over25ms=21 over50ms=10 max_ms=400.0 worst=[400.0/save/12, 68.0/daily/"));
+    bs_fps_format_hitch_detail(&m, "exit", buf, sizeof buf);
+    CHECK(strstr(buf, "hitch_detail(exit)") && buf[strlen(buf) - 1] == ']');
+    bs_fps_reset(&m);
+    CHECK(!m.over25 && !m.over50 && !m.n_top && m.max_ms == 0);
+}
+
+static void env_8a(const char *smooth) {
+    setenv("BS_TARGET_FPS", "60", 1);
+    setenv("BS_DEADLINE_CUT", "1", 1);
+    if (smooth) setenv("BS_SMOOTH_AUTOSAVE", smooth, 1);
+    else unsetenv("BS_SMOOTH_AUTOSAVE");
+}
+
+static void env_8a_clear(void) {
+    unsetenv("BS_TARGET_FPS");
+    unsetenv("BS_DEADLINE_CUT");
+    unsetenv("BS_SMOOTH_AUTOSAVE");
+    unsetenv("BS_SIM_SHARE_MIN");
+    bs_play_config();
+    bs_tick_enter_hook = NULL;
+    bs_tick_exit_hook = NULL;
+}
+
+static uint32_t save_frames, save_tpt_seen;
+/* The save task's loop body: the pump, then the 1 ms sleep. */
+static void f_save_sleep(const int64_t *ns) {
+    (void)ns;
+    save_tpt_seen = (uint32_t)sg_tpt;
+    if (bs_share_active && bs_play_share_gate()) {
+        save_frames++;
+        idler[0x5b8] = 1;                       /* the pump's nested Idle */
+        bs_play_render(sg_render, idler, 0);
+        idler[0x5b8] = 0;
+    }
+    spin(MS);
+}
+
+static uint32_t turn_ticks;
+static uint64_t f_turn(void *i, float dt) {
+    (void)i; (void)dt;
+    if (turn_ticks) sim(turn_ticks, MS);
+    return 0;
+}
+
+static void save_wait(uint32_t ms) {
+    const int64_t ns = 1000000;
+    const uint64_t end = now_ticks() + ms * MS;
+    while (now_ticks() < end) bs_play_save_sleep(&ns);
+}
+
+static void test_smooth_autosave(void) {
+    env_8a(NULL);
+    bs_play_test_save_orig(f_save_sleep);
+    bs_play_test_turn_orig(f_turn);
+    sg_start(NULL, "0", 5000 * HZ);
+    bs_play_test_present(now_ticks());
+    const uint64_t t0 = now_ticks();
+    save_frames = 0;
+    save_wait(120);
+    const uint64_t took = now_ticks() - t0;
+    CHECK(save_tpt_seen == 1 && sg_tpt == 1 && bs_share_active);
+    CHECK(save_frames >= 3 && save_frames <= 1 + took / (HZ / 60));
+    CHECK(bs_play_save_renders() == save_frames);
+    turn_ticks = 0;
+    idler[0x5b8] = 1;                           /* a pump's turn changes nothing */
+    bs_play_turn(idler, 0);
+    idler[0x5b8] = 0;
+    CHECK(sg_tpt == 1 && bs_share_active);
+    set_state(4, 1, 0);
+    bs_play_turn(idler, 0);                     /* the next real turn restores */
+    set_state(4, 0, 0);
+    CHECK(!bs_share_active);
+    bs_play_shutdown();
+
+    sg_start(NULL, "0", 5100 * HZ);             /* ...or the next main-loop frame */
+    save_wait(3);
+    CHECK(sg_tpt == 1);
+    bs_play_render(sg_render, idler, 1);
+    CHECK(sg_tpt == 16 && !bs_share_active);
+    bs_play_shutdown();
+
+    env_8a("0");
+    sg_start(NULL, "0", 5200 * HZ);
+    save_frames = 0;
+    save_wait(3);
+    CHECK(save_tpt_seen == 16 && sg_tpt == 16 && !bs_share_active && !save_frames);
+    bs_play_shutdown();
+    env_8a_clear();
+}
+
+/* A CGameState: the tick of the day and the date in hours. */
+static uint8_t gs[0x200];
+static const uint8_t *gs_ptr = gs;
+static void gs_set(int32_t tick, int32_t day) {
+    const int32_t date = 43800000 + 24 * day;
+    memcpy(gs + 0x8, &tick, 4);
+    memcpy(gs + 0xb8, &date, 4);
+}
+/* micro 1 ms, daily 20 ms, monthly 40 ms */
+static uint64_t cal_tick(void *state, void *cmd) {
+    (void)state; (void)cmd;
+    int32_t tick, date;
+    memcpy(&tick, gs + 0x8, 4);
+    memcpy(&date, gs + 0xb8, 4);
+    uint32_t ms = 1;
+    if (++tick % 10 == 0) {
+        tick = 0;
+        date += 24;
+        ms = (date - 43800000) / 24 % 30 == 0 ? 40 : 20;
+    }
+    memcpy(gs + 0x8, &tick, 4);
+    memcpy(gs + 0xb8, &date, 4);
+    spin(ms * MS);
+    return 0;
+}
+
+static void test_tick_types(void) {
+    env_8a(NULL);
+    sg_start("0", "0", 6000 * HZ);
+    bs_play_test_gamestate(&gs_ptr);
+    bs_play_test_tick_costs(0, 0, 0);
+    bs_tick_orig = cal_tick;
+    uint64_t cost[3];
+    gs_set(0, 792000);                          /* 1 Jan 2200: day % 30 == 0 */
+    for (int i = 0; i < 10; i++) bs_tick(NULL, NULL);
+    bs_play_tick_costs(cost);
+    CHECK(cost[0] > MS / 2 && cost[0] < 3 * MS);        /* not poisoned */
+    CHECK(cost[1] >= 20 * MS && cost[2] == 0);
+    gs_set(0, 792029);                          /* the next day starts a month */
+    for (int i = 0; i < 10; i++) bs_tick(NULL, NULL);
+    bs_play_tick_costs(cost);
+    CHECK(cost[2] >= 40 * MS && cost[0] < 3 * MS && cost[1] < 30 * MS);
+
+    bs_play_test_deadline(16, 0, 2 * MS, MS);
+    bs_play_test_gamestate(&gs_ptr);
+    bs_play_test_tick_costs(2 * MS, 12 * MS, 60 * MS);
+    bs_play_test_present(now_ticks() - 9 * MS);
+    gs_set(0, 792000);                          /* micro then micro: room */
+    CHECK(!bs_tick_is_last(0));
+    gs_set(8, 792000);                          /* micro then daily: cut now */
+    CHECK(bs_tick_is_last(0));
+    gs_set(9, 792000);                          /* the daily one, alone */
+    CHECK(bs_tick_is_last(0));
+    gs_set(8, 792029);                          /* micro then monthly */
+    CHECK(bs_tick_is_last(0));
+    bs_play_test_present(now_ticks() - 3 * MS); /* too young to present: go on */
+    gs_set(8, 792000);
+    CHECK(!bs_tick_is_last(0));
+    bs_play_test_gamestate(NULL);
+    bs_play_shutdown();
+    env_8a_clear();
+}
+
+static void test_empty_passes(void) {
+    env_8a(NULL);
+    static uint8_t gfx[0x100];
+    void *p = gfx;
+    memcpy(idler + 0xd8, &p, sizeof p);
+    bs_play_test_turn_orig(f_turn);
+    sg_start("0", "0", 7000 * HZ);
+    turn_ticks = 1;
+    bs_play_turn(idler, 0);                     /* drew nothing... */
+    bs_play_turn(idler, 0);
+    CHECK(bs_play_empty_passes() == 1);
+    bs_play_test_present(now_ticks());          /* ...this one drew */
+    bs_play_turn(idler, 0);
+    CHECK(bs_play_empty_passes() == 1);
+
+    /* A cut batch is presented however soon after the last frame it ends. */
+    const double stamp = 5.0;
+    double seen;
+    bs_play_test_deadline(16, 0, 19 * MS, MS);
+    bs_play_test_present(now_ticks());
+    memcpy(gfx + 0xd0, &stamp, sizeof stamp);
+    bs_play_render(sg_render, idler, 1);        /* no cut, young: left alone */
+    memcpy(&seen, gfx + 0xd0, sizeof seen);
+    CHECK(seen == stamp);
+    bs_play_test_present(now_ticks());
+    CHECK(bs_tick_is_last(0));
+    bs_play_render(sg_render, idler, 1);
+    memcpy(&seen, gfx + 0xd0, sizeof seen);
+    CHECK(seen == 0);
+    memset(idler + 0xd8, 0, sizeof p);
+    turn_ticks = 0;
+    bs_play_shutdown();
+    env_8a_clear();
+}
+
+static void test_vblank(void) {
+    const uint64_t p = 8333333;
+    CHECK(bs_vblank_next(100, 100, 10) == 100 && bs_vblank_next(101, 100, 10) == 110);
+    CHECK(bs_vblank_next(85, 100, 10) == 90 && bs_vblank_next(100, 130, 10) == 100);
+    CHECK(bs_vblank_divisor(p, 60) == 2 && bs_vblank_divisor(p, 40) == 3);
+    CHECK(bs_vblank_divisor(2 * p, 60) == 1 && bs_vblank_divisor(2 * p, 120) == 1);
+    CHECK(bs_vblank_cadence(0, 2, 3, 10000000) == 2);
+    CHECK(bs_vblank_cadence(2, 2, 3, 18000000) == 3);
+    CHECK(bs_vblank_cadence(3, 2, 3, 16500000) == 3);   /* hysteresis */
+    CHECK(bs_vblank_cadence(2, 2, 3, 16500000) == 2);
+    CHECK(bs_vblank_cadence(3, 2, 3, 15000000) == 2);
+    CHECK(bs_vblank_cadence(2, 2, 0, 90000000) == 2);   /* no battle cadence */
+    CHECK(bs_vblank_deadline(100, 2, 10, 105) == 120);
+    CHECK(bs_vblank_deadline(100, 2, 10, 135) == 140);  /* late: same grid */
+
+    env_8a(NULL);
+    sg_start("0", "0", 8000 * HZ);
+    bs_play_test_deadline(16, 0, 2 * MS, MS);
+    uint64_t now = now_ticks(), ns = (uint64_t)((double)now * 1e9 / (double)HZ);
+    bs_play_test_present(now);
+    bs_play_test_vblank(true, 0, ns, p, ns);            /* a whole frame ahead */
+    CHECK(!bs_tick_is_last(0));
+    bs_play_test_vblank(true, 0, ns, p, ns - 12000000); /* 4.7 ms to the refresh */
+    CHECK(bs_tick_is_last(0));
+    bs_play_test_vblank(false, 0, 0, 0, 0);
+    CHECK(!bs_tick_is_last(0));                         /* off: present anchored */
+    bs_play_shutdown();
+    env_8a_clear();
+
+    if (!bs_play_vblank_start()) {
+        printf("test_play: no display link, CVDisplayLink not tested\n");
+        return;
+    }
+    uint64_t last = 0, period = 0;
+    for (int i = 0; i < 100 && !bs_play_vblank(&last, &period); i++) usleep(5000);
+    if (last) {
+        now = now_ticks();
+        ns = (uint64_t)((double)now * 1e9 / (double)HZ);
+        printf("test_play: display refresh %.3f ms, last %.1f ms ago\n",
+               (double)period / 1e6, ((double)ns - (double)last) / 1e6);
+        CHECK(period > 3000000 && period < 50000000);
+        CHECK((double)ns - (double)last < 100e6 && (double)last - (double)ns < 100e6);
+    } else {
+        printf("test_play: the display link never fired\n");
+    }
+    bs_play_vblank_stop();
+    CHECK(!bs_play_vblank(&last, &period));
 }
 
 static struct { int appends, flushes, trails, updates; double dt; } FXC;
@@ -712,6 +988,11 @@ int main(void) {
     test_share_gate();
     test_pacing();
     test_stutter_guard();
+    test_hitches();
+    test_smooth_autosave();
+    test_tick_types();
+    test_empty_passes();
+    test_vblank();
     test_fx();
     test_real_blood();
     test_emitter_guard();

@@ -15,7 +15,26 @@ void bs_fps_init(bs_fps *m, uint64_t hz) {
 
 void bs_fps_reset(bs_fps *m) { bs_fps_init(m, m->hz); }
 
-void bs_fps_frame(bs_fps *m, uint64_t now) {
+static void note_hitch(bs_fps *m, double ms, const bs_hitch *ctx) {
+    if (ms > m->max_ms) m->max_ms = ms;
+    if (ms <= BS_HITCH_MS) return;
+    m->over25++;
+    m->over50 += ms > 50.0;
+    uint32_t i = m->n_top;
+    if (i == BS_HITCH_TOP) {
+        if (ms <= m->top[i - 1].frame_ms) return;
+        i--;
+    } else {
+        m->n_top++;
+    }
+    for (; i && m->top[i - 1].frame_ms < ms; i--) m->top[i] = m->top[i - 1];
+    m->top[i] = ctx ? *ctx : (bs_hitch){ 0 };
+    m->top[i].frame_ms = ms;
+}
+
+void bs_fps_frame(bs_fps *m, uint64_t now) { bs_fps_frame_ctx(m, now, NULL); }
+
+void bs_fps_frame_ctx(bs_fps *m, uint64_t now, const bs_hitch *ctx) {
     const uint64_t last = m->last;
     m->last = now;
     if (!last || now <= last || now - last > MAX_GAP_S * m->hz) return;
@@ -24,6 +43,7 @@ void bs_fps_frame(bs_fps *m, uint64_t now) {
     m->frames++;
     m->total += d;
     m->at_60 += d * 1000000u <= (uint64_t)SIXTY_LIMIT_US * m->hz;
+    note_hitch(m, (double)d * 1000.0 / (double)m->hz, ctx);
 }
 
 static int by_value(const void *a, const void *b) {
@@ -75,4 +95,28 @@ void bs_fps_format(const bs_fps_summary *s, const char *why, char *buf, size_t l
              "p1_low_fps=%.1f avg_ms=%.2f p95_ms=%.2f p99_ms=%.2f pct_60fps=%.1f%%",
              why, (unsigned long long)s->frames, s->duration_s, s->avg_fps, s->p50_fps,
              s->p1_low_fps, s->avg_ms, s->p95_ms, s->p99_ms, s->pct_60fps);
+}
+
+static const char *hitch_kind(const bs_hitch *h) {
+    return h->had_autosave ? "save" : h->had_monthly ? "monthly"
+           : h->had_daily ? "daily" : h->ticks_run ? "micro" : "idle";
+}
+
+void bs_fps_format_hitches(const bs_fps *m, const char *why, char *buf, size_t len) {
+    int at = snprintf(buf, len, "hitch(%s) over25ms=%llu over50ms=%llu max_ms=%.1f worst=[",
+                      why, (unsigned long long)m->over25, (unsigned long long)m->over50,
+                      m->max_ms);
+    for (uint32_t i = 0; i < m->n_top && i < 8 && at >= 0 && (size_t)at < len; i++)
+        at += snprintf(buf + at, len - (size_t)at, "%s%.1f/%s/%u", i ? ", " : "",
+                       m->top[i].frame_ms, hitch_kind(&m->top[i]), m->top[i].ticks_run);
+    if (at >= 0 && (size_t)at < len) snprintf(buf + at, len - (size_t)at, "]");
+}
+
+void bs_fps_format_hitch_detail(const bs_fps *m, const char *why, char *buf, size_t len) {
+    int at = snprintf(buf, len, "hitch_detail(%s) render_ms/mid/holds/tick=[", why);
+    for (uint32_t i = 0; i < m->n_top && i < 8 && at >= 0 && (size_t)at < len; i++)
+        at += snprintf(buf + at, len - (size_t)at, "%s%.1f/%u/%u/%llu", i ? ", " : "",
+                       m->top[i].render_ms, m->top[i].mid_renders, m->top[i].vblank_holds,
+                       (unsigned long long)m->top[i].sim_tick);
+    if (at >= 0 && (size_t)at < len) snprintf(buf + at, len - (size_t)at, "]");
 }

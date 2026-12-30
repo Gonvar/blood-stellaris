@@ -30,6 +30,14 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
                                  [--mesh-instance|--no-mesh-instance]
                                  [--mesh-lod-px F] [--mesh-lod-ratio F]
                                  [--mesh-lod-max-r F] [--no-target-memo]
+                                 [--vblank-pace] [--battle-fps N]
+                                 [--stutter-guard MS|--no-stutter-guard]
+                                 [--no-smooth-autosave] [--no-tick-type-ema]
+                                 [--wake-one-opt|--no-wake-one-opt]
+                                 [--range-prefilter|--range-prefilter-shadow]
+                                 [--blood-hyperlane|--blood-hyperlane-shadow]
+                                 [--hyperlane-probe] [--prefetch-handles]
+                                 [--no-mesh-inst-anim]
                                  [-- game args...]
   --vanilla   no injection at all
   --probe     hook and count, every call passes through (default)
@@ -120,6 +128,28 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
   --prefer P       fps: 1/target budget (default); speed: 4/3 of it (BS_PREFER)
   --no-chunk-opt / --no-country-pair-memo / --no-deadline-cut / --no-target-memo
                    leave that patch out, also from --play60
+  --vblank-pace    pace frames to the display refresh (BS_VBLANK_PACE=1; needs
+                   --deadline-cut)
+  --battle-fps N   frame-rate lock for battles, 1-60, 0 = off (BS_BATTLE_FPS)
+  --stutter-guard MS  render mid-tick after MS without a frame, 1-1000
+                   (BS_STUTTER_GUARD_MS; on at 14 with --deadline-cut)
+  --no-stutter-guard / --no-smooth-autosave / --no-tick-type-ema
+                   turn that default off (BS_STUTTER_GUARD_MS=0,
+                   BS_SMOOTH_AUTOSAVE=0, BS_TICK_TYPE_EMA=0)
+  --wake-one-opt / --no-wake-one-opt  lock-free wake of a spinning worker
+                   (BS_WAKE_ONE_OPT; on with --worker-opt)
+  --range-prefilter  drop far-off weapon targets early (BS_RANGE_PREFILTER=1)
+  --range-prefilter-shadow  only compare it with the original (wins)
+  --hyperlane-probe  count and time hop-count lookup misses
+                   (BS_HYPERLANE_PROBE=1; changes nothing)
+  --blood-hyperlane-shadow  also solve misses with Blood and compare
+                   (BS_BLOOD_HYPERLANE_SHADOW=1; wins)
+  --blood-hyperlane  answer misses from Blood (BS_BLOOD_HYPERLANE=1; only after
+                   a shadow run with 0 mismatches)
+  --prefetch-handles  also prefetch in the ship, fleet and ship-list loops
+                   (BS_PREFETCH_HANDLES=1; needs --prefetch)
+  --no-mesh-inst-anim  leave animated ships out of instancing
+                   (BS_MESH_INST_ANIM=0)
   --threads N      pass threads=N to the game (job worker count, 1-64)
   (none of the patches work with --vanilla)
 Rendered FPS is logged as fps(periodic)/fps(exit) in every injected mode.
@@ -146,6 +176,12 @@ pcap="${BS_PARTICLE_CAP:-0}" tthin="${BS_TRAIL_THIN:-0}" halffx="${BS_HALF_RATE_
 lodpx="${BS_MESH_LOD_PX:-}" lodratio="${BS_MESH_LOD_RATIO:-}" lodmaxr="${BS_MESH_LOD_MAX_R:-}"
 # Explicit flags, applied after the loop so that a later preset cannot undo them.
 o_pcap="" o_tthin="" o_share="" no_tmemo=0 no_minst=0
+# Phase 7/8. An empty value leaves the shim's own default.
+vblank="${BS_VBLANK_PACE:-0}" battle="${BS_BATTLE_FPS:-0}" guard="${BS_STUTTER_GUARD_MS:-}"
+smooth="${BS_SMOOTH_AUTOSAVE:-}" typeema="${BS_TICK_TYPE_EMA:-}" wake="${BS_WAKE_ONE_OPT:-}"
+range="${BS_RANGE_PREFILTER:-0}" rshadow="${BS_RANGE_PREFILTER_SHADOW:-0}"
+hyper="${BS_BLOOD_HYPERLANE:-0}" hshadow="${BS_BLOOD_HYPERLANE_SHADOW:-0}"
+hprobe="${BS_HYPERLANE_PROBE:-0}" phandles="${BS_PREFETCH_HANDLES:-0}" instanim="${BS_MESH_INST_ANIM:-}"
 threads="" no_orphan=0 keep_copy=0 no_cursor=0 no_msort=0 no_single=0 keep_sleep=0
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -196,6 +232,21 @@ while [ $# -gt 0 ]; do
         --mesh-lod-ratio) [ $# -ge 2 ] || { usage >&2; exit 2; }; lodratio="$2"; shift ;;
         --mesh-lod-max-r) [ $# -ge 2 ] || { usage >&2; exit 2; }; lodmaxr="$2"; shift ;;
         --no-target-memo) no_tmemo=1 ;;
+        --vblank-pace) vblank=1 ;;
+        --battle-fps) [ $# -ge 2 ] || { usage >&2; exit 2; }; battle="$2"; shift ;;
+        --stutter-guard) [ $# -ge 2 ] || { usage >&2; exit 2; }; guard="$2"; shift ;;
+        --no-stutter-guard) guard=0 ;;
+        --no-smooth-autosave) smooth=0 ;;
+        --no-tick-type-ema) typeema=0 ;;
+        --wake-one-opt) wake=1 ;;
+        --no-wake-one-opt) wake=0 ;;
+        --range-prefilter) range=1 ;;
+        --range-prefilter-shadow) rshadow=1 ;;
+        --blood-hyperlane) hyper=1 ;;
+        --blood-hyperlane-shadow) hshadow=1 ;;
+        --hyperlane-probe) hprobe=1 ;;
+        --prefetch-handles) phandles=1 ;;
+        --no-mesh-inst-anim) instanim=0 ;;
         --play60|--play60-max)
                   if [ "$1" = --play60-max ]; then
                       mlod="${BS_MESH_LOD:-1}" mbatch="${BS_MESH_BATCH:-1}"
@@ -259,6 +310,10 @@ done
 [[ "$share" =~ ^(0|0?\.[0-9]+)$ ]] && awk -v s="$share" 'BEGIN { exit !(s <= 0.9) }' ||
     { echo "--sim-share must be 0-0.9" >&2; exit 2; }
 case "$prefer" in fps|speed) ;; *) echo "--prefer must be fps or speed" >&2; exit 2 ;; esac
+[[ "$battle" =~ ^[0-9]{1,2}$ ]] && ((10#$battle <= 60)) ||
+    { echo "--battle-fps must be 1-60 (0 = off)" >&2; exit 2; }
+[ -z "$guard" ] || { [[ "$guard" =~ ^[0-9]{1,4}$ ]] && ((10#$guard <= 1000)); } ||
+    { echo "--stutter-guard must be 1-1000 ms (0 = off)" >&2; exit 2; }
 [ -z "$threads" ] || { [[ "$threads" =~ ^[0-9]{1,2}$ ]] && ((10#$threads >= 1 && 10#$threads <= 64)); } ||
     { echo "--threads must be 1-64" >&2; exit 2; }
 [[ "$hz" =~ ^[0-9]{1,4}$ ]] && ((10#$hz >= 4 && 10#$hz <= 1000)) ||
@@ -299,7 +354,7 @@ args=(-gdpr-compliant "$@")
 
 if [ "$mode" = vanilla ]; then
     [ -z "$auto" ] || { echo "--auto-cmd/BS_AUTO_CMD needs the shim; use --probe" >&2; exit 2; }
-    case "$worker$math$prefetch$opinion$novsync$coalesce$orphan$ring$nocopy$cursor$lod$orphan_all$single$glmt$msort$mlod$census$nosleep$chunk$tmemo$tshadow$pmemo$dmemo$dshadow$deadline$mbatch$minst$eguard$halffx${pcap#0}${tthin#0}${share#0}${target#0}" in
+    case "$worker$math$prefetch$opinion$novsync$coalesce$orphan$ring$nocopy$cursor$lod$orphan_all$single$glmt$msort$mlod$census$nosleep$chunk$tmemo$tshadow$pmemo$dmemo$dshadow$deadline$mbatch$minst$eguard$halffx${pcap#0}${tthin#0}${share#0}${target#0}$vblank${battle#0}$range$rshadow$hyper$hshadow$hprobe$phandles" in
         *[1-9]*) echo "performance patches need the shim; use --probe or --turbo" >&2; exit 2 ;;
     esac
     unset DYLD_INSERT_LIBRARIES
@@ -329,6 +384,14 @@ export BS_CHUNK_OPT="$chunk" BS_SHIP_CHUNK="$schunk" BS_COUNTRY_PAIR_MEMO="$pmem
 export BS_TARGET_MEMO="$tmemo" BS_TARGET_MEMO_SHADOW="$tshadow"
 export BS_DAMAGE_MEMO="$dmemo" BS_DAMAGE_MEMO_SHADOW="$dshadow"
 export BS_DEADLINE_CUT="$deadline" BS_SIM_SHARE_MIN="$share" BS_PREFER="$prefer"
+export BS_VBLANK_PACE="$vblank" BS_BATTLE_FPS="$battle" BS_PREFETCH_HANDLES="$phandles"
+export BS_RANGE_PREFILTER="$range" BS_RANGE_PREFILTER_SHADOW="$rshadow"
+export BS_BLOOD_HYPERLANE="$hyper" BS_BLOOD_HYPERLANE_SHADOW="$hshadow" BS_HYPERLANE_PROBE="$hprobe"
+[ -z "$guard" ] || export BS_STUTTER_GUARD_MS="$guard"
+[ -z "$smooth" ] || export BS_SMOOTH_AUTOSAVE="$smooth"
+[ -z "$typeema" ] || export BS_TICK_TYPE_EMA="$typeema"
+[ -z "$wake" ] || export BS_WAKE_ONE_OPT="$wake"
+[ -z "$instanim" ] || export BS_MESH_INST_ANIM="$instanim"
 if [ "$check" = 1 ]; then export BS_DRY_RUN=1; else unset BS_DRY_RUN; fi
 unset BS_SKIP_UUID_CHECK
 

@@ -46,7 +46,9 @@ void bs_mesh_log_stats(const char *why);
 
 /* ---- internals, exposed for the unit tests ------------------------------- */
 
-#define BS_MESH_MAX_RECS 16384
+#define BS_MESH_INIT_RECS 16384     /* preallocated on the first frame */
+#define BS_MESH_MAX_RECS 65536      /* larger queues are left to the game */
+#define BS_MESH_DEPTHS 4            /* nested renders with their own scratch */
 
 typedef struct {
     int32_t level;
@@ -90,7 +92,9 @@ typedef struct {
         /* records left out of instancing, summed over frames */
         b3_skip_small, b3_skip_anim, b3_skip_flags, b3_skip_custom, b3_skip_other,
         /* skip_custom records differing from their siblings in c4..c13 */
-        b3_diff[10];
+        b3_diff[10],
+        nested_calls, max_depth,    /* depth 0 = not nested */
+        grows;                      /* scratch allocations */
 } bs_mesh_stats;
 void bs_mesh_get_stats(bs_mesh_stats *out);
 void bs_mesh_reset_stats(void);

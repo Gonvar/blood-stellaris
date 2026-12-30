@@ -19,9 +19,18 @@
  *   BS_PREFER           fps (default: 1/BS_TARGET_FPS budget) | speed (4/3 of it)
  *   BS_SIM_SHARE_MIN    0 (off) .. 0.9: in ticks too heavy for one frame, let
  *                       the mid-tick pump draw, giving the sim at least this share
- *   BS_STUTTER_GUARD_MS with BS_DEADLINE_CUT and no sim share: a tick that
- *                       leaves the screen this long without a frame gets one
- *                       from the mid-tick pump (default 18, 0 = off)
+ *   BS_STUTTER_GUARD_MS with BS_DEADLINE_CUT: a tick that leaves the screen
+ *                       this long without a frame gets one from the mid-tick
+ *                       pump, sooner if it is known to be heavy (default 14,
+ *                       0 = off)
+ *   BS_SMOOTH_AUTOSAVE  1 = draw at the target rate while the save task runs
+ *                       (default: BS_DEADLINE_CUT)
+ *   BS_TICK_TYPE_EMA    with BS_DEADLINE_CUT, predict micro, daily and monthly
+ *                       ticks separately (default 1)
+ *   BS_VBLANK_PACE      1 = with BS_DEADLINE_CUT, put frame deadlines on the
+ *                       display's refresh grid (default 0)
+ *   BS_BATTLE_FPS       with BS_VBLANK_PACE, the cadence to hold while a frame
+ *                       needs more than 17.5 ms (e.g. 40; default off)
  */
 #ifndef BS_PLAY_H
 #define BS_PLAY_H
@@ -75,6 +84,40 @@ uint32_t bs_tick_is_last(uint32_t index);
 void bs_play_test_turn_end(uint64_t now);       /* a warp batch just ended */
 void bs_play_test_present(uint64_t now);        /* a frame was swapped */
 void bs_play_test_pump_flag(const uint8_t *flag);
+
+/* The type of each EMA: micro, daily, monthly (cntvct units). */
+void bs_play_tick_costs(uint64_t out[3]);
+/* `slot` points at the CGameState pointer (NULL = every tick is micro). */
+void bs_play_test_gamestate(const uint8_t *const *slot);
+void bs_play_test_tick_costs(uint64_t micro, uint64_t daily, uint64_t monthly);
+
+/* ---- turn and save wait, exposed for the unit tests ---------------------- */
+
+uint64_t bs_play_turn(void *idler, float dt);
+void bs_play_test_turn_orig(uint64_t (*orig)(void *, float));
+uint64_t bs_play_empty_passes(void);    /* turns that ran ticks and drew nothing */
+void bs_play_save_sleep(const int64_t *ns);
+void bs_play_test_save_orig(void (*orig)(const int64_t *));
+uint64_t bs_play_save_renders(void);
+
+/* ---- vblank; times are ns on the cntvct clock ----------------------------- */
+
+bool bs_play_vblank_start(void);        /* false without a display link */
+void bs_play_vblank_stop(void);
+bool bs_play_vblank(uint64_t *last_ns, uint64_t *period_ns);
+/* The first refresh at or after `t`. */
+uint64_t bs_vblank_next(uint64_t t, uint64_t last, uint64_t period);
+/* Refreshes per frame at `fps`, at least 1. */
+uint32_t bs_vblank_divisor(uint64_t period, uint32_t fps);
+/* `battle` (0 = none) above 17.5 ms of need, `base` again below 15.5 ms. */
+uint32_t bs_vblank_cadence(uint32_t current, uint32_t base, uint32_t battle,
+                           uint64_t need_ns);
+/* `n` refreshes after the last shown frame, or the first refresh on that grid
+ * that is not before `earliest`. */
+uint64_t bs_vblank_deadline(uint64_t last_photon, uint32_t n, uint64_t period,
+                            uint64_t earliest);
+void bs_play_test_vblank(bool pace, uint32_t battle_fps, uint64_t last_ns,
+                         uint64_t period_ns, uint64_t last_photon_ns);
 
 /* ---- idle sleep, exposed for the unit tests ------------------------------ */
 

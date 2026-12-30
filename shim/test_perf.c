@@ -8,6 +8,8 @@
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -419,6 +421,462 @@ static void test_park(void) {
     bs_worker_park(slot);
     bs_worker_counts(&hits, &misses);
     CHECK(g_parks == 3 && hits == 1 && misses == 1);
+}
+
+/* ---- wake one ------------------------------------------------------------ */
+
+/* The game's slot: std::mutex at +0, condition_variable at +0x40, flag +0x70. */
+typedef struct {
+    _Alignas(8) pthread_mutex_t mutex;
+    pthread_cond_t cv;
+    uint8_t flag;
+} wslot;
+_Static_assert(offsetof(wslot, cv) == 0x40 && offsetof(wslot, flag) == 0x70 &&
+               sizeof(wslot) == 0x78, "slot layout");
+#define NWORKERS 3
+static wslot g_slots[NWORKERS];
+static struct { wslot *slots; uint8_t pad[0x10]; int32_t count; } g_pool = {
+    .slots = g_slots, .count = NWORKERS };
+static _Atomic unsigned g_real_parks, g_orig_wakes, g_returns;
+static _Atomic int g_pending, g_stop;
+
+/* +0x2795a94 */
+static void game_park(uint8_t *p) {
+    wslot *s = (wslot *)(void *)p;
+    atomic_fetch_add(&g_real_parks, 1);
+    pthread_mutex_lock(&s->mutex);
+    if (s->flag != 2) {
+        __atomic_store_n(&s->flag, 1, __ATOMIC_RELAXED);
+        while (s->flag != 2) pthread_cond_wait(&s->cv, &s->mutex);
+    }
+    __atomic_store_n(&s->flag, 0, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&s->mutex);
+}
+
+static bool flag_slot(wslot *s) {
+    pthread_mutex_lock(&s->mutex);
+    const uint8_t old = s->flag;
+    __atomic_store_n(&s->flag, 2, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&s->mutex);
+    if (old == 1) pthread_cond_broadcast(&s->cv);
+    return old == 1;
+}
+
+/* +0x2795c70 */
+static void game_wake(uint8_t *pool, uint32_t mode) {
+    atomic_fetch_add(&g_orig_wakes, 1);
+    CHECK(pool == (uint8_t *)&g_pool);
+    if (mode > 1) return;
+    if (!mode)
+        for (int i = 0; i < NWORKERS; i++)
+            if (__atomic_load_n(&g_slots[i].flag, __ATOMIC_SEQ_CST) == 1) {
+                flag_slot(&g_slots[i]);
+                return;
+            }
+    for (int i = 0; i < NWORKERS; i++) flag_slot(&g_slots[i]);
+}
+
+static void *one_park(void *slot) {
+    bs_worker_park(slot);
+    atomic_fetch_add(&g_returns, 1);
+    return NULL;
+}
+
+/* The game's worker: take all work, park, look again. */
+static void *worker(void *slot) {
+    while (!atomic_load(&g_stop)) {
+        for (int n = atomic_load(&g_pending); n > 0;)
+            if (atomic_compare_exchange_weak(&g_pending, &n, n - 1)) n = atomic_load(&g_pending);
+        bs_worker_park(slot);
+    }
+    return NULL;
+}
+
+static void wait_ticks(uint64_t ticks) {
+    const uint64_t end = __builtin_arm_rsr64("cntvct_el0") + ticks;
+    while (__builtin_arm_rsr64("cntvct_el0") < end) __builtin_arm_yield();
+}
+
+static void test_wake_one(void) {
+    uint8_t *const pool = (uint8_t *)&g_pool;
+    for (int i = 0; i < NWORKERS; i++) {
+        pthread_mutex_init(&g_slots[i].mutex, NULL);
+        pthread_cond_init(&g_slots[i].cv, NULL);
+    }
+    bs_park_orig = game_park;
+    bs_wake_orig = game_wake;
+    bs_wake_one_opt = true;
+    bs_spin_only_in_tick = false;
+    bs_spin_ticks = 24000000ull * 5;        /* 5 s: only a wake ends it */
+    bs_wake_stats s0, s;
+    bs_wake_counts(&s0);
+
+    /* A spinner is woken with no lock, no park and no call to the game. */
+    pthread_t t[NWORKERS];
+    pthread_create(&t[0], NULL, one_park, &g_slots[1]);
+    while (!atomic_load(&bs_spinning_workers)) usleep(100);
+    CHECK(!pthread_mutex_lock(&g_slots[1].mutex));      /* held: a lock would hang */
+    bs_wake_one(pool, 0);
+    pthread_join(t[0], NULL);
+    pthread_mutex_unlock(&g_slots[1].mutex);
+    bs_wake_counts(&s);
+    CHECK(s.spin_wakes - s0.spin_wakes == 1 && !atomic_load(&g_orig_wakes) &&
+          !atomic_load(&g_real_parks) && !atomic_load(&bs_spinning_workers) &&
+          g_slots[1].flag == 0);
+
+    /* Nobody spinning: the game's path, counted by what it will find. */
+    bs_wake_one(pool, 0);                               /* flags all: fallback */
+    for (int i = 0; i < NWORKERS; i++) CHECK(g_slots[i].flag == 2);
+    g_slots[0].flag = 1;
+    bs_wake_one(pool, 0);                               /* a parked one */
+    bs_wake_one(pool, 1);                               /* other modes: untouched */
+    bs_wake_counts(&s);
+    CHECK(atomic_load(&g_orig_wakes) == 3 && s.calls - s0.calls == 3 &&
+          s.fallbacks - s0.fallbacks == 1 && s.lock_wakes - s0.lock_wakes == 1);
+    for (int i = 0; i < NWORKERS; i++) g_slots[i].flag = 0;
+
+    /* A spinner of another pool is not this pool's to wake. */
+    static wslot other;
+    pthread_mutex_init(&other.mutex, NULL);
+    pthread_cond_init(&other.cv, NULL);
+    pthread_create(&t[0], NULL, one_park, &other);
+    while (!atomic_load(&bs_spinning_workers)) usleep(100);
+    bs_wake_one(pool, 0);
+    bs_wake_counts(&s);
+    CHECK(s.spin_wakes - s0.spin_wakes == 1 && atomic_load(&g_returns) == 1);
+    __atomic_store_n(&other.flag, 2, __ATOMIC_RELEASE); /* the game's own signal */
+    pthread_join(t[0], NULL);
+    for (int i = 0; i < NWORKERS; i++) g_slots[i].flag = 0;
+
+    /* No lost wake: publish, wake one, and someone has to take it. The spin is
+     * short and the gap varies, so wakes land all around the spin's end. */
+    bs_spin_ticks = 48;                                 /* 2 us */
+    bs_wake_counts(&s0);
+    for (int i = 0; i < NWORKERS; i++) pthread_create(&t[i], NULL, worker, &g_slots[i]);
+    const unsigned rounds = 100000;
+    unsigned lost = 0;
+    for (unsigned i = 0; i < rounds && !lost; i++) {
+        wait_ticks(rnd() % 200);
+        atomic_fetch_add(&g_pending, 1);
+        bs_wake_one(pool, 0);
+        const uint64_t end = __builtin_arm_rsr64("cntvct_el0") + 24000000ull * 2;
+        while (atomic_load(&g_pending) && __builtin_arm_rsr64("cntvct_el0") < end) sched_yield();
+        lost += atomic_load(&g_pending) != 0;
+    }
+    CHECK(!lost);
+    atomic_store(&g_stop, 1);
+    game_wake(pool, 1);
+    for (int i = 0; i < NWORKERS; i++) pthread_join(t[i], NULL);
+    bs_wake_counts(&s);
+    CHECK(s.spin_wakes > s0.spin_wakes);
+    printf("  wake one: %u wakes, %llu lock-free, %llu to a parked worker, %llu fallbacks, "
+           "%u lost\n", rounds, s.spin_wakes - s0.spin_wakes, s.lock_wakes - s0.lock_wakes,
+           s.fallbacks - s0.fallbacks, lost);
+    bs_wake_one_opt = false;
+    bs_spin_ticks = 0;
+}
+
+/* ---- hyperlane rows ------------------------------------------------------- */
+
+#define NSYS 300
+typedef struct { uint8_t raw[0x680]; } fsys;
+typedef struct { uint8_t raw[0x80]; } fbyp;
+typedef struct { uint8_t raw[0x28]; } fdb;
+typedef struct { uint64_t pad; void *obj; } fslot;
+typedef struct { uint32_t hash; uint8_t probe; uint64_t key; int64_t dist; uint16_t hops; } fentry;
+_Static_assert(sizeof(fentry) == 32, "path cache entry");
+typedef struct { _Alignas(8) uint8_t raw[0x3950]; } fcountry;
+
+static fsys g_sys[NSYS];
+static uint8_t g_lanes[NSYS][16 * 0x20];
+static uint32_t g_nlanes[NSYS];
+static fbyp g_byp[4];
+static uint32_t g_links[4], g_gate[NSYS];
+static fslot g_sys_slots[NSYS], g_byp_slots[4];
+static fdb g_sys_db, g_byp_db;
+static const uint8_t *g_sys_db_ptr, *g_byp_db_ptr;
+static fcountry g_country[2];
+#define TAB 4096
+static fentry g_tab[2][TAB + 64];
+static int g_locks, g_vanilla_calls, g_vanilla_off;
+
+static void put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void putptr(uint8_t *p, const void *v) { memcpy(p, &v, 8); }
+
+static void add_lane(uint32_t u, uint32_t v) {
+    put32(g_lanes[u] + g_nlanes[u] * 0x20 + 8, v);
+    put32(g_sys[u].raw + 0x654, ++g_nlanes[u]);
+}
+
+static bool has_gate(const uint8_t *c) {
+    uint32_t n;
+    memcpy(&n, c + 0x3884, 4);
+    return n == 3;
+}
+
+/* Reference hop count for this galaxy. */
+static uint16_t bfs(const uint8_t *country, uint32_t src, uint32_t dst) {
+    static uint16_t dist[NSYS];
+    static uint32_t queue[NSYS];
+    memset(dist, 0xff, sizeof dist);
+    uint32_t head = 0, tail = 0;
+    dist[src] = 0;
+    queue[tail++] = src;
+    while (head < tail) {
+        const uint32_t u = queue[head++];
+        for (uint32_t i = 0; i <= g_nlanes[u]; i++) {
+            uint32_t v;
+            if (i < g_nlanes[u]) memcpy(&v, g_lanes[u] + i * 0x20 + 8, 4);
+            else if (g_gate[u] && has_gate(country)) v = u == 0 ? 250 : 0;
+            else break;
+            if (dist[v] == 0xffff) dist[v] = (uint16_t)(dist[u] + 1), queue[tail++] = v;
+        }
+    }
+    return dist[dst];
+}
+
+static bs_path_r fake_vanilla(void *country, void *from, void *to, int shard) {
+    (void)shard;
+    g_vanilla_calls++;
+    uint32_t a, b;
+    memcpy(&a, (uint8_t *)from + 8, 4);
+    memcpy(&b, (uint8_t *)to + 8, 4);
+    uint16_t h = bfs(country, a, b);
+    h = (uint16_t)(h + (h != 0xffff ? g_vanilla_off : 0));
+    return (bs_path_r){ h == 0xffff ? -100000 : (int64_t)h * 100000, h };
+}
+
+static void fake_lock(uint32_t *l) { CHECK(!*l); *l = 1; g_locks++; }
+static void fake_unlock(uint32_t *l) { CHECK(*l == 1); *l = 0; }
+
+/* Robin Hood insert, as the game's probe expects. */
+static bs_inserted fake_insert(void *shard, uint32_t hash, const uint64_t *key,
+                               const void *value) {
+    fentry *e;
+    memcpy(&e, shard, 8);
+    size_t i = hash & (TAB - 1);
+    unsigned p = 1;
+    for (; e[i].probe >= p; i++, p++)
+        if (e[i].key == *key) return (bs_inserted){ (uint8_t *)&e[i], 0 };
+    fentry cur = { hash, (uint8_t)p, *key, 0, 0 };
+    memcpy(&cur.dist, value, 8);
+    memcpy(&cur.hops, (const uint8_t *)value + 8, 2);
+    fentry *const at = &e[i];
+    for (; e[i].probe; i++, cur.probe++)
+        if (e[i].probe < cur.probe) {
+            const fentry x = e[i];
+            e[i] = cur;
+            cur = x;
+        }
+    e[i] = cur;
+    return (bs_inserted){ (uint8_t *)at, 1 };
+}
+
+static void build_galaxy(void) {
+    memset(g_sys, 0, sizeof g_sys);
+    memset(g_nlanes, 0, sizeof g_nlanes);
+    for (uint32_t i = 0; i < NSYS; i++) {
+        put32(g_sys[i].raw + 8, i);
+        putptr(g_sys[i].raw + 0x648, g_lanes[i]);
+        g_sys_slots[i].obj = &g_sys[i];
+    }
+    /* A chain with shortcuts; 290.. is an island. */
+    for (uint32_t i = 1; i < NSYS; i++)
+        if (i != 290) add_lane(i - 1, i), add_lane(i, i - 1);
+    for (int i = 0; i < 80; i++) {
+        const uint32_t u = (uint32_t)(rnd() % 280), v = u + (uint32_t)(rnd() % 10);
+        if (g_nlanes[u] < 12 && g_nlanes[v] < 12) add_lane(u, v), add_lane(v, u);
+    }
+    /* Gateways at 0 and 250: bypasses 1 and 2. */
+    static const uint32_t ids[2] = { 1, 2 };
+    for (uint32_t k = 1; k <= 3; k++) {
+        put32(g_byp[k].raw + 8, k);
+        putptr(g_byp[k].raw + 0x40, &g_links[k]);
+        put32(g_byp[k].raw + 0x4c, k < 3);
+        put32(g_byp[k].raw + 0x78, k == 1 ? 0 : 250);
+        g_byp_slots[k].obj = &g_byp[k];
+    }
+    g_links[1] = 2;
+    g_links[2] = 1;
+    g_gate[0] = g_gate[250] = 1;
+    putptr(g_sys[0].raw + 0x668, &ids[0]);
+    putptr(g_sys[250].raw + 0x668, &ids[1]);
+    put32(g_sys[0].raw + 0x674, 1);
+    put32(g_sys[250].raw + 0x674, 1);
+    putptr(g_sys_db.raw + 0x18, g_sys_slots);
+    put32(g_sys_db.raw + 0x20, NSYS);
+    put32(g_sys_db.raw + 0x24, NSYS - 1);
+    putptr(g_byp_db.raw + 0x18, g_byp_slots);
+    put32(g_byp_db.raw + 0x20, 4);
+    g_sys_db_ptr = g_sys_db.raw;
+    g_byp_db_ptr = g_byp_db.raw;
+}
+
+static void new_tick(void) {
+    atomic_fetch_add(&bs_sim_tick, 1);
+    atomic_store(&bs_tick_depth, 1);
+}
+
+static uint64_t fake_clear(void *a, void *b, void *c, void *d) {
+    (void)b; (void)c; (void)d;
+    return (uint64_t)a;
+}
+
+static char g_hyper_line[256];
+static void keep_line(const char *l) { snprintf(g_hyper_line, sizeof g_hyper_line, "%s", l); }
+
+static const char *blood_path(void) {
+    static const char *const at[] = { "build/libblood_stellaris.dylib",
+                                      "../build/libblood_stellaris.dylib" };
+    const char *env = getenv("BS_BLOOD_LIB");
+    if (env && *env) return env;
+    for (int i = 0; i < 2; i++)
+        if (!access(at[i], R_OK)) return at[i];
+    return NULL;
+}
+
+/* Rows only, on the second country: no shared cache, no shared BFS. */
+static uint16_t g_want0;
+static void *hyper_worker(void *arg) {
+    const uint8_t *country = g_country[1].raw;
+    uintptr_t bad = 0;
+    for (int k = 0; k < 20; k++) {
+        uint32_t n = 0;
+        const uint16_t *row = bs_hyper_row(country, 5, &n);
+        bad += !row || n != NSYS || row[0] != g_want0 || row[295] != 0xffff;
+    }
+    (void)arg;
+    return (void *)bad;
+}
+
+/* Look every pair up in turn and check it against the reference. */
+static void lookup_pairs(int c, int n, uint32_t src, uint32_t stride) {
+    for (int i = 0; i < n; i++) {
+        const uint32_t dst = (src + 1 + (uint32_t)i * stride) % NSYS;
+        const bs_path_r r =
+            bs_hyper_lookup(g_country[c].raw, g_sys[src].raw, g_sys[dst].raw, 1);
+        const uint16_t want = bfs(g_country[c].raw, src, dst);
+        CHECK((uint16_t)r.hops == want &&
+              r.dist == (want == 0xffff ? -100000 : (int64_t)want * 100000));
+    }
+}
+
+static void test_hyperlane(void) {
+    const char *lib = blood_path();
+    if (!lib) {
+        printf("  hyperlane: Blood library not built, SKIPPED\n");
+        return;
+    }
+    setenv("BS_BLOOD_LIB", lib, 1);
+    CHECK(bs_hyper_load_blood());
+    build_galaxy();
+    static const uint32_t usable_a[3] = { 1, 2, 3 }, usable_b[1] = { 3 };
+    for (int c = 0; c < 2; c++) {
+        put32(g_country[c].raw + 8, 100 + (uint32_t)c);
+        putptr(g_country[c].raw + 0x3878, c ? usable_b : usable_a);
+        put32(g_country[c].raw + 0x3884, c ? 1 : 3);
+        for (int s = 0; s < 3; s++) {
+            uint8_t *shard = g_country[c].raw + 0x38f8 + 0x18 * s;
+            putptr(shard, g_tab[c]);
+            put32(shard + 0xc, TAB - 1);
+        }
+    }
+    bs_hyper_game = (bs_hyper_game_t){ &g_sys_db_ptr, &g_byp_db_ptr, fake_lock, fake_unlock,
+                                       fake_lock, fake_unlock, fake_insert };
+    bs_hyper_orig = fake_vanilla;
+    bs_hyper_clear_orig = fake_clear;
+    bs_hyper_log = keep_line;
+    bs_hyper_stats s;
+
+    /* The row itself, with and without the gateway. */
+    new_tick();
+    for (int c = 0; c < 2; c++) {
+        uint32_t n = 0, bad = 0;
+        const uint16_t *row = bs_hyper_row(g_country[c].raw, 5, &n);
+        CHECK(row && n == NSYS);
+        for (uint32_t v = 0; row && v < n; v++) bad += row[v] != bfs(g_country[c].raw, 5, v);
+        CHECK(!bad);
+        if (row) CHECK(row[295] == 0xffff && (c ? row[250] > 10 : row[250] < 10));
+    }
+
+    /* Live: misses come from the row and are cached; hits go to the game. */
+    bs_hyper_mode_set(BS_HYPER_LIVE);
+    g_vanilla_calls = 0;
+    lookup_pairs(0, 40, 7, 7);
+    CHECK(!g_vanilla_calls);
+    bs_hyper_counts(&s);
+    CHECK(s.calls == 40 && s.misses == 40 && s.blood_hits == 40 && !s.fallbacks);
+    const uint64_t rows = s.rows;
+    lookup_pairs(0, 40, 7, 7);
+    CHECK(g_vanilla_calls == 40);
+    bs_hyper_counts(&s);
+    CHECK(s.calls == 80 && s.misses == 40 && s.rows == rows);
+    /* A cleared cache drops the rows as well. */
+    lookup_pairs(0, 1, 9, 1);
+    bs_hyper_counts(&s);
+    const uint64_t before = s.rows;
+    lookup_pairs(0, 1, 9, 2 + 1);
+    CHECK(bs_hyper_clear((void *)7, NULL, NULL, NULL) == 7);
+    lookup_pairs(0, 1, 9, 5);
+    lookup_pairs(0, 2, 9, 11);
+    bs_hyper_counts(&s);
+    CHECK(s.rows >= before && s.rows <= before + 2);
+
+    /* Left alone: other shards, no usable bypass, outside a tick. */
+    bs_hyper_counts(&s);
+    const uint64_t calls = s.calls;
+    g_vanilla_calls = 0;
+    bs_hyper_lookup(g_country[0].raw, g_sys[1].raw, g_sys[2].raw, 0);
+    put32(g_country[1].raw + 0x3884, 0);
+    bs_hyper_lookup(g_country[1].raw, g_sys[1].raw, g_sys[2].raw, 1);
+    put32(g_country[1].raw + 0x3884, 1);
+    bs_hyper_counts(&s);
+    CHECK(s.calls == calls && g_vanilla_calls == 2);
+    atomic_store(&bs_tick_depth, 0);
+    g_vanilla_calls = 0;
+    lookup_pairs(0, 3, 40, 3);
+    bs_hyper_counts(&s);
+    CHECK(g_vanilla_calls == 3 && s.fallbacks == 3);
+
+    /* Shadow: the game's answer is returned, differences are counted. */
+    bs_hyper_mode_set(BS_HYPER_SHADOW);
+    new_tick();
+    lookup_pairs(1, 20, 3, 13);
+    bs_hyper_counts(&s);
+    CHECK(s.shadow_ok == 20 && !s.shadow_mismatches);
+    g_vanilla_off = 1;
+    const bs_path_r off = bs_hyper_lookup(g_country[1].raw, g_sys[4].raw, g_sys[20].raw, 1);
+    CHECK(off.hops == bfs(g_country[1].raw, 4, 20) + 1u);
+    g_vanilla_off = 0;
+    bs_hyper_counts(&s);
+    CHECK(s.shadow_mismatches == 1 && strstr(g_hyper_line, "mismatch country=101 src=4 dst=20"));
+
+    /* A one-way link: the whole country is left to the game. */
+    bs_hyper_mode_set(BS_HYPER_LIVE);
+    add_lane(100, 200);
+    new_tick();
+    g_vanilla_calls = 0;
+    lookup_pairs(0, 5, 101, 17);
+    bs_hyper_counts(&s);
+    CHECK(g_vanilla_calls == 5 && s.asymmetric == 1 && s.fallbacks == 8 && !s.traps);
+    add_lane(200, 100);
+
+    /* Each thread has its own graph and rows. */
+    new_tick();
+    g_want0 = bfs(g_country[1].raw, 5, 0);
+    pthread_t t[4];
+    for (uintptr_t i = 0; i < 4; i++) pthread_create(&t[i], NULL, hyper_worker, (void *)i);
+    for (int i = 0; i < 4; i++) {
+        void *r;
+        pthread_join(t[i], &r);
+        CHECK(!r);
+    }
+    atomic_store(&bs_tick_depth, 0);
+    bs_hyper_mode_set(BS_HYPER_OFF);
+    bs_hyper_counts(&s);
+    printf("  hyperlane: %llu rows from %s, %llu shadow ok, %llu planted mismatch\n",
+           (unsigned long long)s.rows, lib, (unsigned long long)s.shadow_ok,
+           (unsigned long long)s.shadow_mismatches);
 }
 
 static uint64_t g_seen;
@@ -1130,8 +1588,13 @@ static void keep_log(const char *line) {
 static void test_install(void) {
     static const char *const on[] = {
         "BS_PREFETCH", "BS_PREFETCH_HANDLES", "BS_NO_TARGET_COPY", "BS_RANGE_PREFILTER",
-        "BS_OPINION_CACHE" };
+        "BS_OPINION_CACHE", "BS_WORKER_OPT", "BS_CHUNK_OPT" };
     for (size_t i = 0; i < sizeof on / sizeof *on; i++) setenv(on[i], "1", 1);
+    const bool blood = blood_path() != NULL;
+    if (blood) {
+        setenv("BS_BLOOD_LIB", blood_path(), 1);
+        setenv("BS_BLOOD_HYPERLANE_SHADOW", "1", 1);
+    }
 
     /* Not the verified build: everything refuses and nothing is written. */
     const size_t len = 0x3700000;
@@ -1171,6 +1634,15 @@ static void test_install(void) {
           strstr(g_log, "prefetch_rebuild@0x7c8704 verified") &&
           strstr(g_log, "prefetch_all(exit) ships=") &&
           strstr(g_log, "range_prefilter(exit) calls="));
+    CHECK(strstr(g_log, "wake_one@0x2795c70 verified") &&
+          strstr(g_log, "wake_one(exit) calls=") &&
+          strstr(g_log, "chunk_opt_move@0x11ab26c verified") &&
+          branch_to((const uint32_t *)(const void *)(g_text + 0x11ab26c)) != 0);
+    if (blood)
+        CHECK(strstr(g_log, "blood_hyperlane_clear@0x2be27c verified") &&
+              strstr(g_log, "blood_hyperlane@0x2c53e8 verified") &&
+              strstr(g_log, "blood_hyperlane mode=shadow") &&
+              strstr(g_log, "blood_hyperlane(exit) calls="));
     printf("  install: %u/%u patches verified and applied to a copy of the game code\n",
            installed, requested - before);
     if (installed != requested - before) printf("%s", g_log);
@@ -1194,6 +1666,8 @@ int main(void) {
     test_target_copy2();
     test_prefetch_all();
     test_range();
+    test_wake_one();
+    test_hyperlane();
     test_install();             /* last: it repoints the originals */
     printf("test_perf: %s (%d failures)\n", failures ? "FAIL" : "PASS", failures);
     return failures != 0;

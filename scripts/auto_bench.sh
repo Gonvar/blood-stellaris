@@ -29,7 +29,14 @@ usage: auto_bench.sh [--save TITLE] [--mode probe|active|turbo] [--hz N]
                      [--half-rate-fx] [--mesh-batch]
                      [--mesh-instance|--no-mesh-instance]
                      [--mesh-lod-px F] [--mesh-lod-ratio F] [--mesh-lod-max-r F]
-                     [--no-target-memo]
+                     [--no-target-memo] [--vblank-pace] [--battle-fps N]
+                     [--stutter-guard MS|--no-stutter-guard]
+                     [--no-smooth-autosave] [--no-tick-type-ema]
+                     [--wake-one-opt|--no-wake-one-opt]
+                     [--range-prefilter|--range-prefilter-shadow]
+                     [--blood-hyperlane|--blood-hyperlane-shadow]
+                     [--hyperlane-probe] [--prefetch-handles]
+                     [--no-mesh-inst-anim]
   --play60         100% lossless 60 FPS Fastest-speed play (mesh instancing on;
                    lossless visuals, sim not bit-identical: opinion cache)
   --play60-max     3,200-ship mega-battle preset, 100% ship hulls visible
@@ -68,10 +75,15 @@ while [ $# -gt 0 ]; do
         --chunk-opt|--no-chunk-opt|--target-memo|--target-memo-shadow|\
         --country-pair-memo|--no-country-pair-memo|--damage-memo|--damage-memo-shadow|\
         --deadline-cut|--no-deadline-cut|--play60-max|--half-rate-fx|--mesh-batch|\
-        --mesh-instance|--no-mesh-instance|--no-target-memo)
+        --mesh-instance|--no-mesh-instance|--no-target-memo|\
+        --vblank-pace|--no-stutter-guard|--no-smooth-autosave|--no-tick-type-ema|\
+        --wake-one-opt|--no-wake-one-opt|--range-prefilter|--range-prefilter-shadow|\
+        --blood-hyperlane|--blood-hyperlane-shadow|--hyperlane-probe|--prefetch-handles|\
+        --no-mesh-inst-anim)
             extra+=("$1") ;;
         --target-fps|--warp-min|--warp-max|--threads|--ship-chunk|--sim-share|--prefer|\
-        --particle-cap|--trail-thin|--mesh-lod-px|--mesh-lod-ratio|--mesh-lod-max-r)
+        --particle-cap|--trail-thin|--mesh-lod-px|--mesh-lod-ratio|--mesh-lod-max-r|\
+        --battle-fps|--stutter-guard)
             [ $# -ge 2 ] || { usage >&2; exit 2; }
             extra+=("$1" "$2")
             shift ;;
@@ -259,5 +271,5 @@ fi
 echo "--- counters when the command fired"
 new_log | grep -E 'stats\(auto_cmd\)' | sed 's/^.*] /  /' || true
 echo "--- counters at exit"
-new_log | grep -E '(stats|fps|warp|gl_opt|cursor|mesh_opt|idle_sleep|chunk_opt|target_memo|country_pair_memo|damage_memo|governor|particle_cap|trail_thin|half_rate_fx|mesh_batch|emitter_guard)\(exit\)|gl_mt\(init\)' | sed 's/^.*] /  /' ||
+new_log | grep -E '(stats|fps|warp|gl_opt|cursor|mesh_opt|idle_sleep|chunk_opt|target_memo|country_pair_memo|damage_memo|governor|particle_cap|trail_thin|half_rate_fx|mesh_batch|emitter_guard|stutter_guard|hitch|hitch_detail|tick_ema|vblank|wake_one|blood_hyperlane|range_prefilter|prefetch_all)\(exit\)|gl_mt\(init\)' | sed 's/^.*] /  /' ||
     { echo "  (no exit stats; last periodic:)"; new_log | grep 'stats(periodic)' | tail -n 5; }

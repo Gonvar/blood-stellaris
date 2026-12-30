@@ -2,9 +2,13 @@
  * Phase 2B opt-in performance kernels for Stellaris v4.6.2 arm64.
  * Every patch verifies the exact game bytes first and is skipped otherwise.
  *
- * Env (each "1" enables; all default off):
+ * Env (each "1" enables; all default off unless noted):
  *   BS_WORKER_OPT     spin-then-park + user-interactive QoS on Task_N workers
  *   BS_WORKER_SPIN_US spin budget before parking (default 50, 0-1000)
+ *   BS_WAKE_ONE_OPT   wake a spinning worker without locks (1 with BS_WORKER_OPT)
+ *   BS_HYPERLANE_PROBE  count and time hop-count lookup misses (+0x2c53e8)
+ *   BS_BLOOD_HYPERLANE_SHADOW  also solve misses with Blood and compare (wins)
+ *   BS_BLOOD_HYPERLANE  answer misses from Blood's full row
  *   BS_FAST_MATH      sine core, inlined integer sqrt, modifier id scan
  *                     (BS_FAST_SIN=0 / BS_FAST_SQRT=0 / BS_FAST_MODSCAN=0 drop one)
  *   BS_PREFETCH       8-ahead prefetch in the per-ship weapon loop
@@ -60,6 +64,15 @@ extern uint64_t bs_spin_ticks;              /* cntvct ticks; 0 = no spin */
 extern bool bs_spin_only_in_tick;
 void bs_worker_park(uint8_t *slot);
 void bs_worker_counts(uint64_t *spin_hits, uint64_t *spin_parks);
+
+/* +0x2795c70: mode 0 wakes one worker of the pool, 1 wakes all. */
+typedef void (*bs_wake_fn)(uint8_t *pool, uint32_t mode);
+extern bs_wake_fn bs_wake_orig;
+extern bool bs_wake_one_opt;                /* spinners publish themselves */
+extern _Atomic uint64_t bs_spinning_workers; /* bit per published spinner */
+void bs_wake_one(uint8_t *pool, uint32_t mode);
+typedef struct { uint64_t calls, spin_wakes, lock_wakes, fallbacks; } bs_wake_stats;
+void bs_wake_counts(bs_wake_stats *out);
 
 typedef uint64_t (*bs_tick_fn)(void *state, void *cmd);
 extern bs_tick_fn bs_tick_orig;
@@ -151,6 +164,39 @@ typedef struct {
     uint64_t calls, passed, cands_in, cands_kept, shadow_mismatches;
 } bs_range_stats;
 void bs_range_counts(bs_range_stats *out);
+
+/* ---- hop-count lookup (+0x2c53e8), battle_opt.c -------------------------- */
+
+typedef struct { int64_t dist; uint64_t hops; } bs_path_r;  /* x0, x1; low 16 bits */
+typedef bs_path_r (*bs_lookup_fn)(void *country, void *from, void *to, int shard);
+typedef void (*bs_lock_fn)(uint32_t *lock);
+typedef struct { uint8_t *entry; uint64_t inserted; } bs_inserted;
+typedef bs_inserted (*bs_insert_fn)(void *shard, uint32_t hash, const uint64_t *key,
+                                    const void *value);
+typedef uint64_t (*bs_clear_fn)(void *a, void *b, void *c, void *d);
+typedef enum { BS_HYPER_OFF, BS_HYPER_PROBE, BS_HYPER_SHADOW, BS_HYPER_LIVE } bs_hyper_mode;
+typedef struct {
+    const uint8_t *const *systems, *const *bypasses;    /* the game's db globals */
+    bs_lock_fn lock_shared, unlock_shared, lock, unlock;
+    bs_insert_fn insert;
+} bs_hyper_game_t;
+extern bs_hyper_game_t bs_hyper_game;
+extern bs_lookup_fn bs_hyper_orig;          /* +0x2c53e8 */
+extern bs_clear_fn bs_hyper_clear_orig;     /* +0x2be27c */
+extern bs_perf_log_fn bs_hyper_log;
+void bs_hyper_mode_set(bs_hyper_mode mode);
+/* dlopen BS_BLOOD_LIB, else the library beside this one. False: unusable. */
+bool bs_hyper_load_blood(void);
+bs_path_r bs_hyper_lookup(void *country, void *from, void *to, int shard);
+uint64_t bs_hyper_clear(void *a, void *b, void *c, void *d);
+/* This thread's hop row from system `src` (index < *n, 0xFFFF unreachable), or
+ * NULL when the lookup must be left to the game. */
+const uint16_t *bs_hyper_row(const uint8_t *country, uint32_t src, uint32_t *n);
+typedef struct {
+    uint64_t calls, misses, rows, blood_hits, fallbacks, miss_ticks, shadow_ok,
+        shadow_mismatches, asymmetric, traps;
+} bs_hyper_stats;
+void bs_hyper_counts(bs_hyper_stats *out);
 
 /* perf_thunks.S */
 extern const uint64_t *bs_modscan_defs_slot;    /* the game's definition-table global */

@@ -56,8 +56,16 @@ static void consume(void) {
     ncalls++;
 }
 
+static void (*nest)(void);         /* runs once inside the next draw */
+
 static uint64_t f_render(void *g, const void *c, uint64_t layer, uint64_t w3, uint64_t w4) {
     (void)g; (void)c; (void)layer; (void)w3; (void)w4;
+    if (nest) {
+        void (*const fn)(void) = nest;
+        nest = NULL;
+        fn();
+    }
+    if (q.count > BS_MESH_MAX_RECS) return 7;
     seen_count = q.count;
     seen_ptr = q.recs;
     if (simulate) consume();
@@ -465,6 +473,91 @@ static void test_instance(void) {
     bs_inst_backend = bs_inst_gl_draw;
 }
 
+/* A nested render builds its own queue while the outer one's scratch is the
+ * queue, draws it, and puts the fields back. */
+enum { INNER = 20000 };
+static bs_mesh_rec inner[2][INNER];
+static int inner_level;
+static const bs_mesh_rec *outer_list[BS_MESH_DEPTHS + 2];
+static uint32_t nest_levels;
+
+static void nested_render(void) {
+    static bs_mesh_rec snapshot[BS_MESH_DEPTHS + 2][INNER];
+    const int level = inner_level++;
+    bs_mesh_rec *const list = q.recs;
+    const int32_t count = q.count, capacity = q.capacity;
+    outer_list[level] = list;
+    CHECK(count <= INNER);
+    memcpy(snapshot[level], list, (size_t)count * sizeof *list);
+    bs_mesh_rec *const mine = inner[level & 1];
+    static bs_mesh_rec own[BS_MESH_DEPTHS + 2][INNER];
+    bs_mesh_rec *const use = level < 2 ? mine : own[level];
+    for (uint32_t i = 0; i < INNER; i++) use[i] = recs[(i + (uint32_t)level + 1) % INNER];
+    q.recs = use;
+    q.count = q.capacity = INNER;
+    if (inner_level < (int)nest_levels) nest = nested_render;
+    CHECK(bs_mesh_run(&q, f_render, gfx, cam, 1, 0, 0) == 7);
+    CHECK(q.recs == use && q.count == INNER);
+    q.recs = list;
+    q.count = count;
+    q.capacity = capacity;
+    CHECK(!memcmp(snapshot[level], list, (size_t)count * sizeof *list));
+}
+
+static void test_growth_and_nesting(void) {
+    bs_mesh_cfg c = config(true, false, 0);
+    static const uint32_t sizes[] = { 16385, 24576, BS_MESH_MAX_RECS };
+    for (int k = 0; k < 3; k++) {
+        const uint32_t n = sizes[k];
+        fill(n, 40, near_);
+        const bs_mesh_stats s = run(&c, 1, 0);
+        CHECK(!s.overflow && s.max_recs == n && s.runs_out == 40 && !s.anomalies);
+        CHECK(restored(n) && seen_count == (int32_t)n && seen_ptr != recs);
+        for (uint32_t i = 0; i < n; i++)
+            CHECK(!memcmp(&seen[i], &before[index_of(&seen[i])], sizeof *seen));
+        fill(n, 40, near_);                 /* steady state: nothing allocated */
+        CHECK(!run(&c, 1, 0).grows);
+    }
+    fill(64, 4, near_);                     /* past the cap: the game's own path */
+    q.count = BS_MESH_MAX_RECS + 1;
+    CHECK(run(&c, 1, 0).overflow == 1);
+
+    /* All-unique resources at the cap of one size: the hash table still ends. */
+    fill(32768, 64, near_);
+    static blob unique[32768];
+    for (uint32_t i = 0; i < 32768; i++) putp(objects[i].raw, 0x60, &unique[i]);
+    CHECK(run(&c, 1, 0).groups == 32768);
+
+    for (nest_levels = 1; nest_levels <= BS_MESH_DEPTHS + 1; nest_levels++) {
+        fill(INNER, 7, near_);
+        inner_level = 0;
+        nest = nested_render;
+        const bs_mesh_stats s = run(&c, 1, 0);
+        const uint32_t deepest = nest_levels < BS_MESH_DEPTHS ? nest_levels
+                                                              : BS_MESH_DEPTHS;
+        CHECK(inner_level == (int)nest_levels && !s.overflow && !s.anomalies);
+        CHECK(s.nested_calls == nest_levels && s.max_depth == deepest);
+        CHECK(restored(INNER));
+        /* Every depth that swapped the queue has a list of its own. */
+        for (uint32_t i = 0; i < deepest; i++) {
+            CHECK(outer_list[i] != recs);
+            for (uint32_t j = 0; j < i; j++) CHECK(outer_list[i] != outer_list[j]);
+        }
+    }
+
+    c.batch = c.inst = true;                /* B2/B3 stay with the outermost */
+    c.inst_min = c.batch_min = 8;
+    give_geometry(3, 1);
+    nest_levels = 1;
+    fill(INNER, 3, near_);
+    inner_level = 0;
+    nest = nested_render;
+    CHECK(!run(&c, 1, 0).overflow && restored(INNER));
+    nest = NULL;
+    printf("test_mesh: 16385..%u records and depth %d nesting, overflow=0\n",
+           (unsigned)BS_MESH_MAX_RECS, BS_MESH_DEPTHS);
+}
+
 static void test_speed(void) {
     bs_mesh_cfg c = config(true, false, 0);
     fill(4000, 40, near_);
@@ -484,6 +577,7 @@ int main(void) {
     test_lod();
     test_batch();
     test_instance();
+    test_growth_and_nesting();
     test_speed();
     printf("test_mesh: %s\n", failures ? "FAIL" : "PASS");
     return failures != 0;

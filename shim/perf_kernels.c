@@ -84,6 +84,41 @@ static counter g_spin_hits, g_spin_parks, g_qos_set, g_qos_failed, g_qos_other;
 static inline uint64_t cntvct(void) { return __builtin_arm_rsr64("cntvct_el0"); }
 
 /*
+ * Wake one (+0x2795c70, mode 0). A spinning worker has flag 0, so the game's
+ * wake-one does not see it and locks every worker's mutex instead. Spinners
+ * therefore publish a state of our own. The game's flag is never written
+ * without its mutex: a plain store could land between the park's read of the
+ * flag and its "parked" store, and the wake would be lost.
+ *
+ * SPINNING -> SIGNALLED (waker) and SPINNING -> NONE (spinner, before it parks)
+ * are both CAS, so exactly one wins. Either the spinner sees the signal and
+ * searches again, or the waker takes the game's own path.
+ */
+enum { SPIN_NONE, SPIN_SPINNING, SPIN_SIGNALLED };
+#define SPIN_MAX 64                 /* threads beyond this spin unpublished */
+#define SLOT_STRIDE 0x78
+#define SLOT_FLAG 0x70
+typedef struct {
+    _Alignas(128) _Atomic(uint8_t *) slot;
+    _Atomic uint32_t state;
+} spin_reg;
+static spin_reg g_spin[SPIN_MAX];
+static _Atomic uint32_t g_spin_ids;
+static __thread int t_spin_id;      /* 0 untried, -1 none, else index + 1 */
+_Atomic uint64_t bs_spinning_workers;
+bool bs_wake_one_opt;
+bs_wake_fn bs_wake_orig;
+static counter g_wake_calls, g_wake_spin, g_wake_lock, g_wake_fallback;
+
+static int spin_id(void) {
+    if (__builtin_expect(!t_spin_id, 0)) {
+        const uint32_t i = atomic_fetch_add(&g_spin_ids, 1);
+        t_spin_id = i < SPIN_MAX ? (int)i + 1 : -1;
+    }
+    return t_spin_id - 1;
+}
+
+/*
  * slot+0x70: 0 running, 1 parked, 2 signalled. Spinning first is inside the
  * game's own protocol: the waker stores 2 and only broadcasts if it saw 1, and
  * the original park returns at once when it finds 2.
@@ -92,15 +127,74 @@ void bs_worker_park(uint8_t *slot) {
     if (bs_spin_ticks &&
         (!bs_spin_only_in_tick ||
          atomic_load_explicit(&bs_tick_depth, memory_order_relaxed) > 0)) {
+        const int id = bs_wake_one_opt ? spin_id() : -2;
+        spin_reg *const r = id >= 0 ? &g_spin[id] : NULL;
+        if (r) {
+            atomic_store_explicit(&r->slot, slot, memory_order_release);
+            atomic_store(&r->state, SPIN_SPINNING);
+            atomic_fetch_or(&bs_spinning_workers, 1ull << id);
+        }
         const uint64_t end = cntvct() + bs_spin_ticks;
         bool hit;
-        while (!(hit = __atomic_load_n(slot + 0x70, __ATOMIC_ACQUIRE) == 2) &&
+        while (!(hit = __atomic_load_n(slot + SLOT_FLAG, __ATOMIC_ACQUIRE) == 2 ||
+                       (r && atomic_load_explicit(&r->state, memory_order_acquire) ==
+                                 SPIN_SIGNALLED)) &&
                cntvct() < end)
             __builtin_arm_yield();
+        if (r) {
+            atomic_fetch_and(&bs_spinning_workers, ~(1ull << id));
+            uint32_t want = SPIN_SPINNING;
+            if (!atomic_compare_exchange_strong(&r->state, &want, SPIN_NONE)) {
+                /* A wake was handed to us, maybe after the loop gave up. */
+                atomic_store(&r->state, SPIN_NONE);
+                COUNT(g_spin_hits.v);
+                return;
+            }
+        }
         if (hit) COUNT(g_spin_hits.v);
         else COUNT(g_spin_parks.v);
     }
     bs_park_orig(slot);
+}
+
+/* pool: +0 slot array, +0x18 int32 worker count. */
+void bs_wake_one(uint8_t *pool, uint32_t mode) {
+    if (mode != 0) {
+        bs_wake_orig(pool, mode);
+        return;
+    }
+    COUNT(g_wake_calls.v);
+    uint8_t *const slots = *(uint8_t *const *)(const void *)pool;
+    const int32_t n = __atomic_load_n((const int32_t *)(const void *)(pool + 0x18),
+                                      __ATOMIC_ACQUIRE);
+    if (n > 0) {
+        /* The job was published before this call. */
+        atomic_thread_fence(memory_order_seq_cst);
+        for (uint64_t mask = atomic_load(&bs_spinning_workers); mask; mask &= mask - 1) {
+            spin_reg *const r = &g_spin[__builtin_ctzll(mask)];
+            const uint8_t *s = atomic_load_explicit(&r->slot, memory_order_acquire);
+            if (s < slots || s >= slots + (size_t)n * SLOT_STRIDE) continue;
+            /* Already leaving on the game's flag: wake someone else. */
+            if (__atomic_load_n(s + SLOT_FLAG, __ATOMIC_RELAXED) == 2) continue;
+            uint32_t want = SPIN_SPINNING;
+            if (atomic_compare_exchange_strong(&r->state, &want, SPIN_SIGNALLED)) {
+                COUNT(g_wake_spin.v);
+                return;
+            }
+        }
+        bool parked = false;                /* only to label the count */
+        for (int32_t i = 0; i < n && !parked; i++)
+            parked = __atomic_load_n(slots + (size_t)i * SLOT_STRIDE + SLOT_FLAG,
+                                     __ATOMIC_RELAXED) == 1;
+        if (parked) COUNT(g_wake_lock.v);
+        else COUNT(g_wake_fallback.v);
+    }
+    bs_wake_orig(pool, mode);
+}
+
+void bs_wake_counts(bs_wake_stats *o) {
+    *o = (bs_wake_stats){ LOAD(g_wake_calls.v), LOAD(g_wake_spin.v), LOAD(g_wake_lock.v),
+                          LOAD(g_wake_fallback.v) };
 }
 
 void bs_worker_counts(uint64_t *spin_hits, uint64_t *spin_parks) {
@@ -321,7 +415,8 @@ static struct {
     unsigned requested, installed;
     bool worker, fast_sin, fast_sqrt, modscan, prefetch, opinion, tick;
     bool chunk, target, pair, damage;
-    bool prefetch_all, range;
+    bool prefetch_all, range, wake, move_chunk;
+    bool hyper;
 } P;
 
 __attribute__((format(printf, 1, 2)))
@@ -364,10 +459,10 @@ static bool refuse(const char *name, uint64_t offset) {
 
 static bool entry_patch(const char *name, uint64_t offset, size_t len, uint64_t hash,
                         void *replacement, void **orig) {
-    static bs_hook hooks[16];
+    static bs_hook hooks[24];
     static unsigned n;
     P.requested++;
-    if (n == 16 || !bytes_match(offset, len, hash)) return refuse(name, offset);
+    if (n == 24 || !bytes_match(offset, len, hash)) return refuse(name, offset);
     return report(name, offset,
                   bs_hook_install_entry(&hooks[n++], at(offset), replacement, orig,
                                         P.img->text_end));
@@ -375,9 +470,9 @@ static bool entry_patch(const char *name, uint64_t offset, size_t len, uint64_t 
 
 static bool call_patch(const char *name, uint64_t offset, void *replacement,
                        void **orig) {
-    static bs_hook hooks[24];
+    static bs_hook hooks[32];
     static unsigned n;
-    if (n == 24) return refuse(name, offset);
+    if (n == 32) return refuse(name, offset);
     return report(name, offset,
                   bs_hook_install_call(&hooks[n++], at(offset), replacement, orig));
 }
@@ -429,7 +524,15 @@ static void install_chunk_opt(void) {
         else P.chunk |= call_patch("chunk_opt", S[i].call, (void *)bs_ship_sched,
                                    (void **)&bs_sched_orig);
     }
-    say("perf chunk_opt target_chunk=%d", bs_ship_chunk);
+    /* +0x11ab26c: the movement parallel-for, mode 0 = one chunk per worker. */
+    P.requested++;
+    if (!scheduler_matches() || !bytes_match(0x11ab250, 0x3c, 0x596062bd98e10215ull) ||
+        !bytes_match(0x11b6c80, 0x150, 0xe2de22e2f88202cdull))
+        refuse("chunk_opt_move", 0x11ab26c);
+    else
+        P.chunk |= P.move_chunk = call_patch("chunk_opt_move", 0x11ab26c,
+                                             (void *)bs_ship_sched, (void **)&bs_sched_orig);
+    say("perf chunk_opt target_chunk=%d movement=%d", bs_ship_chunk, P.move_chunk);
 }
 
 static void install_target_memo(bool shadow) {
@@ -569,6 +672,63 @@ static void install_range_prefilter(bool shadow) {
     say("perf range_prefilter shadow=%d min_cands=%d", shadow, BS_RANGE_MIN_CANDS);
 }
 
+/* ---- 8.5: hop-count lookup +0x2c53e8, docs/re_hyperlane_wire.md ----------- */
+
+static void install_hyperlane(bs_hyper_mode mode) {
+    bool ok = bytes_match(0x2c53e8, 0x2ac, 0x392c10d3ab65d41aull) &&
+              bytes_match(0x5bd1a4, 0x1c, 0xfd1f081c0ac23a30ull) &&   /* cache key */
+              bytes_match(0x279542c, 0x44, 0x9d8e46f0203d02c8ull) &&
+              bytes_match(0x2795470, 0x0c, 0x6910987f043243fbull);
+    if (ok && mode != BS_HYPER_PROBE)
+        ok = bytes_match(0x310fe0, 0x804, 0x99aa96f611a92e3bull) &&   /* the search */
+             bytes_match(0x3117e4, 0x21c, 0x0447033968427bd0ull) &&   /* its edge rule */
+             bytes_match(0x30f350, 0x21c, 0x704ec3a4c609fca0ull) &&
+             bytes_match(0x1007e4, 0x9c, 0x7645aa970e175b54ull) &&
+             bytes_match(0x100880, 0x40, 0xbce441f89e1c4c45ull) &&
+             bytes_match(0x1057bc, 0x254, 0xa6c7cb572aa24397ull) &&
+             bytes_match(0x310490, 0x35c, 0x1f1af5c7cba92425ull) &&
+             bytes_match(0x279549c, 0x38, 0xaeac17e6f6605903ull) &&
+             bytes_match(0x27954d4, 0x0c, 0x2d7c6f623c69666bull) &&
+             bytes_match(0x2be27c, 0x124, 0xa4107b7b51cb82ebull) &&   /* cache clear */
+             const_is(0x3024868, -100000) && const_is(0x3024860, 100000) &&
+             const_is(0x3024788, 0);
+    if (!ok) {
+        P.requested++;
+        refuse("blood_hyperlane", 0x2c53e8);
+        return;
+    }
+    if (mode != BS_HYPER_PROBE) {
+        if (!P.tick) {
+            P.requested++;
+            say("perf blood_hyperlane refused: needs the sim_tick hook");
+            return;
+        }
+        if (!bs_hyper_load_blood()) {
+            P.requested++;
+            say("perf blood_hyperlane refused: Blood library or bs_graph_* missing");
+            return;
+        }
+    }
+    bs_hyper_game.systems = (const uint8_t *const *)(const void *)at(0x35aa848);
+    bs_hyper_game.bypasses = (const uint8_t *const *)(const void *)at(0x35aafc0);
+    bs_hyper_game.lock_shared = (bs_lock_fn)(void *)at(0x279542c);
+    bs_hyper_game.unlock_shared = (bs_lock_fn)(void *)at(0x2795470);
+    bs_hyper_game.lock = (bs_lock_fn)(void *)at(0x279549c);
+    bs_hyper_game.unlock = (bs_lock_fn)(void *)at(0x27954d4);
+    bs_hyper_game.insert = (bs_insert_fn)(void *)at(0x310490);
+    bs_hyper_log = P.log;
+    bs_hyper_mode_set(mode);
+    /* The clear hook first: rows must never outlive a change it reports. */
+    if (mode != BS_HYPER_PROBE &&
+        !entry_patch("blood_hyperlane_clear", 0x2be27c, 0x124, 0xa4107b7b51cb82ebull,
+                     (void *)bs_hyper_clear, (void **)&bs_hyper_clear_orig))
+        return;
+    P.hyper = entry_patch("blood_hyperlane", 0x2c53e8, 0x2ac, 0x392c10d3ab65d41aull,
+                          (void *)bs_hyper_lookup, (void **)&bs_hyper_orig);
+    say("perf blood_hyperlane mode=%s", !P.hyper ? "off" : mode == BS_HYPER_PROBE ? "probe"
+        : mode == BS_HYPER_SHADOW ? "shadow" : "live");
+}
+
 void bs_perf_setup(const bs_image_info *img, bs_perf_log_fn log) {
     P.img = img;
     P.log = log;
@@ -582,7 +742,10 @@ void bs_perf_setup(const bs_image_info *img, bs_perf_log_fn log) {
     const bool pair = on("BS_COUNTRY_PAIR_MEMO", false);
     const bool damage_shadow = on("BS_DAMAGE_MEMO_SHADOW", false);
     const bool damage = damage_shadow || on("BS_DAMAGE_MEMO", false);
-    if (worker || opinion || warp || target || pair || damage)
+    const bs_hyper_mode hyper = on("BS_BLOOD_HYPERLANE_SHADOW", false) ? BS_HYPER_SHADOW
+        : on("BS_BLOOD_HYPERLANE", false) ? BS_HYPER_LIVE
+        : on("BS_HYPERLANE_PROBE", false) ? BS_HYPER_PROBE : BS_HYPER_OFF;
+    if (worker || opinion || warp || target || pair || damage || hyper > BS_HYPER_PROBE)
         P.tick = entry_patch("sim_tick", 0x7c6a5c, 0x40, 0x7dc67c38fc3004b6ull,
                              (void *)bs_tick, (void **)&bs_tick_orig);
 
@@ -594,6 +757,12 @@ void bs_perf_setup(const bs_image_info *img, bs_perf_log_fn log) {
         bs_spin_only_in_tick = P.tick;
         P.worker = entry_patch("worker_park", 0x2795a94, 0x80, 0x21a37ddebfea3542ull,
                                (void *)bs_worker_park, (void **)&bs_park_orig);
+        /* Without the spin there is nothing to wake lock-free. */
+        if (P.worker && bs_spin_ticks && on("BS_WAKE_ONE_OPT", true)) {
+            P.wake = entry_patch("wake_one", 0x2795c70, 0x180, 0x644f11afc8bc31ebull,
+                                 (void *)bs_wake_one, (void **)&bs_wake_orig);
+            bs_wake_one_opt = P.wake;
+        }
         static void *init_orig;
         P.requested++;
         if (!bytes_match(0x2797888, 0x78, 0xff8124420109256aull) ||
@@ -662,6 +831,7 @@ void bs_perf_setup(const bs_image_info *img, bs_perf_log_fn log) {
         }
     }
     if (on("BS_CHUNK_OPT", false)) install_chunk_opt();
+    if (hyper != BS_HYPER_OFF) install_hyperlane(hyper);
     if ((target || pair || damage) && !P.tick) {
         P.requested++;
         say("perf battle memos refused: need the sim_tick hook");
@@ -695,6 +865,25 @@ void bs_perf_log_stats(const char *why) {
             (unsigned long long)LOAD(g_qos_set.v),
             (unsigned long long)LOAD(g_qos_failed.v),
             (unsigned long long)LOAD(g_qos_other.v));
+    if (P.wake) {
+        bs_wake_stats w;
+        bs_wake_counts(&w);
+        say("wake_one(%s) calls=%llu spin_wakes=%llu lock_wakes=%llu fallbacks=%llu", why,
+            (unsigned long long)w.calls, (unsigned long long)w.spin_wakes,
+            (unsigned long long)w.lock_wakes, (unsigned long long)w.fallbacks);
+    }
+    if (P.hyper) {
+        bs_hyper_stats h;
+        bs_hyper_counts(&h);
+        say("blood_hyperlane(%s) calls=%llu misses=%llu blood_rows=%llu blood_hits=%llu "
+            "fallbacks=%llu miss_ms=%.1f shadow_ok=%llu shadow_mismatches=%llu "
+            "asymmetric=%llu traps=%llu", why, (unsigned long long)h.calls,
+            (unsigned long long)h.misses, (unsigned long long)h.rows,
+            (unsigned long long)h.blood_hits, (unsigned long long)h.fallbacks,
+            1e3 * (double)h.miss_ticks / (double)__builtin_arm_rsr64("cntfrq_el0"),
+            (unsigned long long)h.shadow_ok, (unsigned long long)h.shadow_mismatches,
+            (unsigned long long)h.asymmetric, (unsigned long long)h.traps);
+    }
     if (P.prefetch)
         say("stats(%s) perf prefetch calls=%llu", why,
             (unsigned long long)bs_prefetch_calls);

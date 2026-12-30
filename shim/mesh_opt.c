@@ -50,7 +50,6 @@
 #define GL_VIEWPORT_ENUM 0x0BA2
 
 #define SORT_MIN 32
-#define SLOTS 32768             /* 2 * BS_MESH_MAX_RECS */
 #define TOP_SLOTS 512
 #define PX_BINS 6
 #define PX_UNKNOWN INFINITY
@@ -63,20 +62,32 @@ static struct {
     bs_mesh_log_fn log;
     const uint8_t *base;
     unsigned requested, installed;
-    bool live, busy;
+    bool live;
+    int depth;                      /* bs_mesh_run frames now swapping the queue */
     bs_mesh_stats s;
     uint64_t prep_ticks, prep_max;
     uint64_t px_hist[PX_BINS], ratio_hist[PX_BINS];
     bool camera_logged;
 } M;
 
-/* All preallocated: nothing is allocated on the render path. */
-static struct { uintptr_t res; uint32_t key, stamp, id; } slots[SLOTS];
-static uint32_t stamp;
-static uint32_t gid_of[BS_MESH_MAX_RECS], group_n[BS_MESH_MAX_RECS];
-static float size_of[BS_MESH_MAX_RECS], radius_of[BS_MESH_MAX_RECS], size_tmp[BS_MESH_MAX_RECS];
-static uint8_t keep[BS_MESH_MAX_RECS];
-static bs_mesh_rec scratch[BS_MESH_MAX_RECS];
+/*
+ * Working memory, one set per nesting depth so that a render inside a render
+ * never touches the outer one's queue. Allocated on first use at
+ * BS_MESH_INIT_RECS (nothing after that in steady state) and doubled up to
+ * BS_MESH_MAX_RECS when a queue outgrows it. One block per depth.
+ */
+typedef struct { uintptr_t res; uint32_t key, stamp, id; } mesh_slot;
+typedef struct {
+    uint32_t cap, nslots, stamp;    /* nslots: 4 * cap, a power of two */
+    void *block;
+    mesh_slot *slots;
+    bs_mesh_rec *scratch;           /* the queue the consumer is given */
+    uintptr_t *group_res;
+    uint32_t *gid_of, *group_n, *group_first, *at;
+    float *size_of, *radius_of, *size_tmp;
+    uint8_t *keep;
+} mesh_work;
+static mesh_work works[BS_MESH_DEPTHS];
 static struct { uintptr_t res; uint64_t recs; float radius; uint32_t subs; } top[TOP_SLOTS];
 
 static inline uint64_t cntvct(void) { return __builtin_arm_rsr64("cntvct_el0"); }
@@ -202,13 +213,44 @@ static unsigned bin_of(float v, const float *edges) {
     return bin;
 }
 
+/* Room for `need` records (need <= BS_MESH_MAX_RECS); contents are not kept.
+ * False: out of memory, the work is as it was. */
+static bool reserve(mesh_work *w, uint32_t need) {
+    if (need <= w->cap) return true;
+    uint32_t cap = BS_MESH_INIT_RECS;
+    while (cap < need) cap *= 2;
+    const size_t nslots = 4 * (size_t)cap;
+    /* In order of alignment, the records first (malloc gives 16). */
+    const size_t bytes = cap * sizeof(bs_mesh_rec) + nslots * sizeof(mesh_slot) +
+        cap * (sizeof(uintptr_t) + 4 * sizeof(uint32_t) + 3 * sizeof(float) + 1);
+    uint8_t *p = calloc(1, bytes);
+    if (!p) return false;
+    free(w->block);
+    *w = (mesh_work){ .cap = cap, .nslots = (uint32_t)nslots, .block = p };
+    w->scratch = (bs_mesh_rec *)(void *)p;      p += cap * sizeof *w->scratch;
+    w->slots = (mesh_slot *)(void *)p;          p += nslots * sizeof *w->slots;
+    w->group_res = (uintptr_t *)(void *)p;      p += cap * sizeof *w->group_res;
+    w->gid_of = (uint32_t *)(void *)p;          p += cap * sizeof *w->gid_of;
+    w->group_n = (uint32_t *)(void *)p;         p += cap * sizeof *w->group_n;
+    w->group_first = (uint32_t *)(void *)p;     p += cap * sizeof *w->group_first;
+    w->at = (uint32_t *)(void *)p;              p += cap * sizeof *w->at;
+    w->size_of = (float *)(void *)p;            p += cap * sizeof *w->size_of;
+    w->radius_of = (float *)(void *)p;          p += cap * sizeof *w->radius_of;
+    w->size_tmp = (float *)(void *)p;           p += cap * sizeof *w->size_tmp;
+    w->keep = p;
+    M.s.grows++;
+    return true;
+}
+
 /* Find or insert; true if the key is new in this frame. */
-static bool slot_for(uintptr_t res, uint32_t key, uint32_t new_id, uint32_t *id) {
+static bool slot_for(mesh_work *w, uintptr_t res, uint32_t key, uint32_t new_id,
+                     uint32_t *id) {
     uint64_t h = (uint64_t)(res >> 3) * 0x9e3779b97f4a7c15ull + key * 0xbf58476d1ce4e5b9ull;
+    mesh_slot *const slots = w->slots;
     for (uint32_t i = (uint32_t)(h >> 40);; i++) {
-        i &= SLOTS - 1;
-        if (slots[i].stamp != stamp) {
-            slots[i].stamp = stamp;
+        i &= w->nslots - 1;
+        if (slots[i].stamp != w->stamp) {
+            slots[i].stamp = w->stamp;
             slots[i].res = res;
             slots[i].key = key;
             slots[i].id = *id = new_id;
@@ -240,8 +282,11 @@ static int by_size_desc(const void *a, const void *b) {
 }
 
 /* Keep the `cap` largest of the kept records; returns how many were dropped. */
-static uint32_t cap_draws(uint32_t n, uint32_t kept, uint32_t cap) {
+static uint32_t cap_draws(mesh_work *w, uint32_t n, uint32_t kept, uint32_t cap) {
     if (kept <= cap) return 0;
+    const float *const size_of = w->size_of;
+    float *const size_tmp = w->size_tmp;
+    uint8_t *const keep = w->keep;
     uint32_t k = 0;
     for (uint32_t i = 0; i < n; i++)
         if (keep[i]) size_tmp[k++] = size_of[i];
@@ -260,8 +305,9 @@ static uint32_t cap_draws(uint32_t n, uint32_t kept, uint32_t cap) {
 }
 
 /* No camera: keep `cap` records spread evenly over the queue. */
-static uint32_t cap_evenly(uint32_t n, uint32_t kept, uint32_t cap) {
+static uint32_t cap_evenly(mesh_work *w, uint32_t n, uint32_t kept, uint32_t cap) {
     if (kept <= cap) return 0;
+    uint8_t *const keep = w->keep;
     uint64_t k = 0;
     for (uint32_t i = 0; i < n; i++) {
         if (!keep[i]) continue;
@@ -274,17 +320,21 @@ static uint32_t cap_evenly(uint32_t n, uint32_t kept, uint32_t cap) {
 #include "mesh_batch_impl.h"
 #include "mesh_inst_impl.h"
 
-/* Fill scratch[] from recs[0..n); returns the number of records to submit, or
+/* Fill w->scratch from recs[0..n); returns the number of records to submit, or
  * -1 to leave the queue as it is. */
-static int32_t prepare(const bs_mesh_rec *recs, uint32_t n, const void *cam,
+static int32_t prepare(mesh_work *w, const bs_mesh_rec *recs, uint32_t n, const void *cam,
                        const void *gfx) {
-    if (!++stamp) {
-        memset(slots, 0, sizeof slots);
-        stamp = 1;
+    if (!++w->stamp) {
+        memset(w->slots, 0, w->nslots * sizeof *w->slots);
+        w->stamp = 1;
     }
     uint32_t groups = 0, runs_in = 0, prev = UINT32_MAX, distinct = 0;
-    static uintptr_t group_res[BS_MESH_MAX_RECS];
-    static uint32_t group_first[BS_MESH_MAX_RECS];
+    uintptr_t *const group_res = w->group_res;
+    uint32_t *const group_first = w->group_first, *const gid_of = w->gid_of,
+             *const group_n = w->group_n;
+    float *const size_of = w->size_of, *const radius_of = w->radius_of;
+    uint8_t *const keep = w->keep;
+    bs_mesh_rec *const scratch = w->scratch;
     for (uint32_t i = 0; i < n; i++) {
         const uintptr_t obj = (uintptr_t)recs[i].object;
         uintptr_t res = 0;
@@ -294,13 +344,13 @@ static int32_t prepare(const bs_mesh_rec *recs, uint32_t n, const void *cam,
             flags = *(const uint8_t *)(obj + OBJ_FLAGS);
         }
         uint32_t id;
-        if (slot_for(res, ((uint32_t)recs[i].level << 8) | flags, groups, &id)) {
+        if (slot_for(w, res, ((uint32_t)recs[i].level << 8) | flags, groups, &id)) {
             group_res[id] = res;
             group_first[id] = i;
             group_n[id] = 0;
             groups++;
             uint32_t unused;
-            distinct += slot_for(res, UINT32_MAX, 0, &unused);
+            distinct += slot_for(w, res, UINT32_MAX, 0, &unused);
         }
         gid_of[i] = id;
         group_n[id]++;
@@ -338,8 +388,8 @@ static int32_t prepare(const bs_mesh_rec *recs, uint32_t n, const void *cam,
             }
         }
         if (capping) {
-            const uint32_t d = have_camera ? cap_draws(n, kept, M.cfg.max_draws)
-                                           : cap_evenly(n, kept, M.cfg.max_draws);
+            const uint32_t d = have_camera ? cap_draws(w, n, kept, M.cfg.max_draws)
+                                           : cap_evenly(w, n, kept, M.cfg.max_draws);
             kept -= d;
             M.s.capped += d;
         }
@@ -363,7 +413,7 @@ static int32_t prepare(const bs_mesh_rec *recs, uint32_t n, const void *cam,
     }
     if (sort) {
         /* Counting sort: groups in first-appearance order, stable inside. */
-        static uint32_t at[BS_MESH_MAX_RECS];
+        uint32_t *const at = w->at;
         memset(group_n, 0, groups * sizeof *group_n);
         for (uint32_t i = 0; i < n; i++) group_n[gid_of[i]] += keep[i];
         uint32_t sum = 0;
@@ -390,45 +440,62 @@ static int32_t prepare(const bs_mesh_rec *recs, uint32_t n, const void *cam,
 
 uint64_t bs_mesh_run(bs_mesh_queue *q, bs_mesh_render_fn orig, void *gfx,
                      const void *cam, uint64_t layer, uint64_t w3, uint64_t w4) {
-    if ((uint32_t)layer != 1 || (uint32_t)w3 || (uint32_t)w4 || M.busy ||
-        !pthread_main_np())
+    if ((uint32_t)layer != 1 || (uint32_t)w3 || (uint32_t)w4 || !pthread_main_np())
         return orig(gfx, cam, layer, w3, w4);
+    const int depth = M.depth;
+    if (depth) {
+        M.s.nested_calls++;
+        if ((uint64_t)depth > M.s.max_depth) M.s.max_depth = (uint64_t)depth;
+    }
     bs_mesh_rec *const recs = q->recs;
-    const int32_t n = q->count;
-    if (n <= 0 || !recs || n > BS_MESH_MAX_RECS) {
-        M.s.overflow += n > BS_MESH_MAX_RECS;
+    const int32_t n = q->count, capacity = q->capacity;
+    if (n <= 0 || !recs || depth >= BS_MESH_DEPTHS)
+        return orig(gfx, cam, layer, w3, w4);
+    mesh_work *const w = &works[depth];
+    /* Room for the game's whole capacity too: while scratch stands in for the
+     * queue, an append below that capacity must stay inside it. */
+    uint32_t need = (uint32_t)n;
+    if (capacity > n)
+        need = capacity < BS_MESH_MAX_RECS ? (uint32_t)capacity : BS_MESH_MAX_RECS;
+    if (n > BS_MESH_MAX_RECS || !reserve(w, need)) {
+        M.s.overflow++;
         return orig(gfx, cam, layer, w3, w4);
     }
     const uint64_t t0 = cntvct();
     M.s.frames++;
     M.s.total_recs += (uint32_t)n;
     if ((uint32_t)n > M.s.max_recs) M.s.max_recs = (uint32_t)n;
-    const int32_t m = prepare(recs, (uint32_t)n, cam, gfx);
+    const int32_t m = prepare(w, recs, (uint32_t)n, cam, gfx);
     const uint64_t cost = cntvct() - t0;
     M.prep_ticks += cost;
     if (cost > M.prep_max) M.prep_max = cost;
-    if (M.cfg.batch || M.cfg.inst) {
+    M.depth = depth + 1;
+    /* B2 and B3 keep their lists in one place: only the outermost uses them. */
+    if (!depth && (M.cfg.batch || M.cfg.inst)) {
         uint64_t ret = 0;
-        const bs_mesh_rec *const src = m < 0 ? recs : scratch;
+        const bs_mesh_rec *const src = m < 0 ? recs : w->scratch;
         const uint32_t count = (uint32_t)(m < 0 ? n : m);
-        M.busy = true;
         const bool drawn =
             (M.cfg.inst && inst_render(q, orig, gfx, cam, layer, src, count, &ret)) ||
             (M.cfg.batch && batch_render(q, orig, gfx, cam, layer, src, count, &ret));
-        M.busy = false;
-        if (drawn) return ret;
+        if (drawn) {
+            M.depth = depth;
+            return ret;
+        }
     }
-    if (m < 0) return orig(gfx, cam, layer, w3, w4);
-
-    M.busy = true;
-    q->recs = scratch;
-    q->count = m;
-    const uint64_t ret = orig(gfx, cam, layer, w3, w4);
-    /* Nothing appends during the draw; count it if that ever changes. */
-    M.s.anomalies += q->recs != scratch || q->count != m;
-    q->recs = recs;
-    q->count = n;
-    M.busy = false;
+    uint64_t ret;
+    if (m < 0) {
+        ret = orig(gfx, cam, layer, w3, w4);
+    } else {
+        q->recs = w->scratch;
+        q->count = m;
+        ret = orig(gfx, cam, layer, w3, w4);
+        /* Nothing appends during the draw; count it if that ever changes. */
+        M.s.anomalies += q->recs != w->scratch || q->count != m;
+        q->recs = recs;
+        q->count = n;
+    }
+    M.depth = depth;
     return ret;
 }
 
@@ -477,6 +544,9 @@ void bs_mesh_log_stats(const char *why) {
         (unsigned long long)s->unknown, (unsigned long long)s->cam_rejected,
         (unsigned long long)s->overflow, (unsigned long long)s->anomalies,
         (double)M.prep_ticks / f * us, (double)M.prep_max * us);
+    say("mesh_opt(%s) nested_calls=%llu max_depth=%llu scratch_grows=%llu "
+        "scratch_recs=%u", why, (unsigned long long)s->nested_calls,
+        (unsigned long long)s->max_depth, (unsigned long long)s->grows, works[0].cap);
     say("mesh_opt(%s) px_hist <1=%llu <2.5=%llu <5=%llu <10=%llu <25=%llu >=25=%llu", why,
         (unsigned long long)M.px_hist[0], (unsigned long long)M.px_hist[1],
         (unsigned long long)M.px_hist[2], (unsigned long long)M.px_hist[3],
