@@ -323,7 +323,7 @@ void bs_opinion_counts(uint64_t *hits, uint64_t *misses, uint64_t *bypasses) {
 /*
  * CShipUpdateParallelFunc deep-copies the fleet's target lists for every ship
  * and only reads the copy. Pass the map entry itself, and skip the destructor.
- * `site` is +0x844c14; docs/re_armada_combat_sim.md section 1.
+ * `site` is +0x844c14; docs/research/re_armada_combat_sim.md section 1.
  */
 #define TC_TAIL ((0x844c90 - 0x844c14) / 4)
 static const uint32_t TC_OLD[4] = { 0x91004101, 0x910123E0, 0x9400066E, 0x14000018 };
@@ -672,7 +672,7 @@ static void install_range_prefilter(bool shadow) {
     say("perf range_prefilter shadow=%d min_cands=%d", shadow, BS_RANGE_MIN_CANDS);
 }
 
-/* ---- 8.5: hop-count lookup +0x2c53e8, docs/re_hyperlane_wire.md ----------- */
+/* ---- 8.5: hop-count lookup +0x2c53e8, docs/research/re_hyperlane_wire.md ----------- */
 
 static void install_hyperlane(bs_hyper_mode mode) {
     bool ok = bytes_match(0x2c53e8, 0x2ac, 0x392c10d3ab65d41aull) &&

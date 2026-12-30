@@ -1,7 +1,7 @@
 # blood-stellaris: performance roadmap after Phase 1
 
 Target: Stellaris 4.6.2 (9281), arm64 slice, UUID `7187791D-5227-3B7C-A4D1-E39760ED1DA2`, M1 Pro (8P + 2E).
-Offsets are from `__TEXT` base `0x100000000`. This builds on `docs/re_hotspots.md` and does not repeat it.
+Offsets are from `__TEXT` base `0x100000000`. This builds on `docs/research/re_hotspots.md` and does not repeat it.
 
 Evidence labels:
 

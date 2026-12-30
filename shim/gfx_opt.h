@@ -1,6 +1,6 @@
 /*
  * Phase 10B: 3D graphics update optimizations for Stellaris v4.6.2 arm64
- * (docs/opus_phase10_battle_cpu.md, 4.3-4.6). Every function is verified by
+ * (docs/research/opus_phase10_battle_cpu.md, 4.3-4.6). Every function is verified by
  * FNV-1a before it is patched.
  *
  * Env (each on only when "1"):

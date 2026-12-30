@@ -56,7 +56,7 @@
 #include "play.h"
 
 /* ------------------------------------------------------------------------
- * HOOK TABLE - offsets from docs/re_hotspots.md. BS_HOOK_OFFSET replaces it.
+ * HOOK TABLE - offsets from docs/research/re_hotspots.md. BS_HOOK_OFFSET replaces it.
  *   KIND_GATE         bool gate(void *idler, double slack): ask the game
  *                     first, then let Blood veto a "yes". Between Blood's
  *                     deadlines it answers "no" without asking anyone

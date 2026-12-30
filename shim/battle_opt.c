@@ -1,7 +1,7 @@
 /*
- * Phase 4B battle-sim kernels (docs/opus_60fps_armada_plan.md section 5, A1-A4),
- * the per-weapon range prefilter (docs/re_armada_combat_sim.md section 2.2) and
- * the hyperlane hop rows (docs/re_hyperlane_wire.md).
+ * Phase 4B battle-sim kernels (docs/research/opus_60fps_armada_plan.md section 5, A1-A4),
+ * the per-weapon range prefilter (docs/research/re_armada_combat_sim.md section 2.2) and
+ * the hyperlane hop rows (docs/research/re_hyperlane_wire.md).
  * Hook bodies only; perf_kernels.c verifies the game bytes and installs them.
  */
 #include <dlfcn.h>

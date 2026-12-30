@@ -1,5 +1,5 @@
 /*
- * Phase 3: see gl_opt.h and docs/re_60fps_render.md. Offsets are from the image
+ * Phase 3: see gl_opt.h and docs/research/re_60fps_render.md. Offsets are from the image
  * base of Stellaris v4.6.2 arm64.
  */
 #include <mach/mach.h>
@@ -749,7 +749,7 @@ static void emit_draw(void *ctx, void *camera, uint64_t queue) {
 /* ---- light texture rotation (W1) ------------------------------------------
  * +0x29ea964 re-specifies the whole texture. The two light textures are still
  * in use by the previous frame's GPU work, so the driver waits for it
- * (docs/opus_gl_metal_deep_dive.md). Four names in turn remove the wait; the
+ * (docs/research/opus_gl_metal_deep_dive.md). Four names in turn remove the wait; the
  * engine binds by tex->name at every use. */
 #define TEXUP_OFFSET 0x29ea964ull
 #define TEXUP_LEN 0x90

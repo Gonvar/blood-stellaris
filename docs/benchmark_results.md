@@ -1,76 +1,127 @@
 # Benchmark results
 
-Apple M1 Pro, macOS 27.2.1, Stellaris `Corona Borealis v4.6.2 (9281)` arm64. All numbers come from real live runs.
+Official report for commit `7d15767`: medians of 3 alternating runs per configuration, from real live games.
 
-## How to read these
+## Method
 
-- Each row is a single run, not a median. Treat small differences as noise.
-- "Sampled" runs had `sample` attached, which slows the game. Do not compare them closely with un-sampled runs.
-- `--play60` keeps visuals lossless, but its opinion cache makes the simulation not bit-identical to vanilla.
+| | |
+|---|---|
+| Machine | Apple M1 Pro (8P + 2E), macOS 27.2.1, 120 Hz display |
+| Game | Stellaris `Corona Borealis v4.6.2 (9281)`, arm64 |
+| Profiler | None attached (un-sampled) |
+| Order | 3 repetitions per configuration, alternating (vanilla, patched, vanilla, …) |
+| Vanilla | `--mode probe`: the shim counts and passes every call through |
+| Peacetime | Late-game save `2200.04.03_TEST`, `observe;one_year`, Fastest speed, autosaves on |
+| Battle | Same save plus `hyper_swarm_armada.txt` and `hyper_swarm_clash.txt` (3,200+ small ships against Cetana), 30 s of unpaused live combat |
 
-## Peacetime / late-game, Fastest speed
+The patched battle runs all peaked at `max_recs=14,851` queued meshes, so they drew the same full view. Vanilla runs have no mesh counter; they use the same scripts and camera.
 
-`2200.04.03_TEST.sav`, `one_year`. Lower time is better. Speedup is against automated vanilla (83.6 s) / manual vanilla (78.0 s).
+`1% low` is the reciprocal of the mean of the slowest 1% of frames. `p99` is the 99th percentile frame time. Judder frames are counted against the display refresh.
 
-| Run | `one_year` | Speedup (auto / manual) | FPS (avg / p50) |
+## Peacetime late game, `one_year`
+
+### Medians (min – max)
+
+| Metric | Vanilla | `--play60` | Change | `--play60 --vblank-pace` (n=1) |
+|---|---|---|---|---|
+| `one_year` | 84.42 s (83.56–85.42) | **35.32 s** (35.14–39.11) | **2.39× faster** | 34.94 s (2.42×) |
+| avg FPS | 31.6 (31.2–31.7) | **63.6** (63.1–64.1) | 2.01× | 54.8 |
+| p50 FPS | 39.9 (39.9–40.0) | **58.4** (58.3–59.0) | 1.46× | 54.0 |
+| 1% low FPS | 14.8 (14.4–15.4) | **32.2** (29.2–32.4) | 2.18× | 28.5 |
+| p99 frame | 58.75 ms (58.68–59.79) | **25.53 ms** (25.43–26.63) | 2.30× lower | 28.35 ms |
+| Frames > 50 ms | 493 (490–519) | **1** (1–2) | 493× fewer | 1 |
+
+### Per run
+
+| Run | `one_year` | avg | p50 | 1% low | p99 | ≥ 60 FPS | > 25 ms | > 50 ms | Judder |
+|---|---|---|---|---|---|---|---|---|---|
+| Vanilla 1 | 84.42 s | 31.6 | 39.9 | 15.4 | 58.68 ms | 33.2% | 1416 | 493 | 735 / 2679 |
+| Vanilla 2 | 85.42 s | 31.7 | 40.0 | 14.4 | 59.79 ms | 33.7% | 1423 | 519 | 865 / 2736 |
+| Vanilla 3 | 83.56 s | 31.2 | 39.9 | 14.8 | 58.75 ms | 33.1% | 1433 | 490 | 721 / 2617 |
+| `--play60` 1 | 35.14 s | 63.6 | 58.3 | 32.4 | 25.53 ms | 49.5% | 31 | 1 | 1376 / 2215 |
+| `--play60` 2 | 39.11 s | 63.1 | 58.4 | 29.2 | 26.63 ms | 49.7% | 70 | 2 | 1527 / 2430 |
+| `--play60` 3 | 35.32 s | 64.1 | 59.0 | 32.2 | 25.43 ms | 50.0% | 36 | 1 | 1350 / 2226 |
+| `--play60 --vblank-pace` | 34.94 s | 54.8 | 54.0 | 28.5 | 28.35 ms | 30.8% | 74 | 1 | 774 / 1948 |
+
+`--vblank-pace` trades average FPS for an even cadence: 774 judder frames against a `--play60` median of 1,376. It was run once.
+
+## 3,200+ ship battle against Cetana
+
+### Medians (min – max)
+
+| Metric | Vanilla | `--play60` | `--play60-max` |
 |---|---|---|---|
-| Manual vanilla | 78.0 s | - / 1.00× | - |
-| Automated vanilla (`--probe`) | 83.6 s | 1.00× / - | - |
-| Phase 1: mid-tick redraw gate @ 4 Hz ¹ | 51.45 s | 1.62× / 1.52× | - |
-| Phase 1.5: `--turbo` (10 Hz outer render) | 46.4 s | 1.80× / 1.68× | - |
-| Raw `ticks_per_turn 30` ² | 32.36 s | 2.58× / 2.41× | 6 |
-| Phase 2: `--play60`, before Metal VB orphaning | 78.03 s | 1.07× / 1.00× | 28.8 / 26.6 |
-| Phase 3: `--play60` ³ | 52.79 s | 1.58× / 1.48× | 42.2 / 51.9 |
-| Phase 3 + `BS_GL_ORPHAN_ALL=1 BS_WARP_MIN_N=2` | 42.42 s | 1.97× / 1.84× | 36.3 / 53.2 |
-| Phase 4: `--play60`, un-sampled ⁴ | 38.86 s | 2.15× / 2.01× | 43.6 / 53.2 |
-| **Phase 6B: `--play60`, un-sampled** ⁵ | **37.96 s** | **2.20× / 2.05×** | **48.0 / 62.1** |
+| avg FPS | 1.5 (1.4–1.5) | **32.4** (30.8–33.0), 21.6× | **43.4** (43.3–44.0), 28.9× |
+| p50 FPS | 1.0 (1.0–1.0) | **37.0** (35.0–37.9), 37.0× | **42.7** (42.2–42.8), 42.7× |
+| 1% low FPS | 0.6 (0.6–0.7) | **4.0** (3.7–4.0), 6.7× | **6.0** (5.7–6.3), 10.0× |
+| Average frame | 671.9 ms | 30.8 ms | 23.0 ms |
+| p99 frame | 1,552.5 ms | 154.7 ms | 77.4 ms |
+| Frames ≥ 60 FPS | 0.0% | 4.7% | **31.5%** |
 
-Phase 6B also had 63.2% of frames at 60 FPS or better, a 3.71 ms render tail and 3.90 ms per tick.
+`--play60-max` keeps 100% of ship hulls. It hides tiny turrets, thins particles and trails, and updates small distant ships every other frame.
 
-1. Taken on a loaded machine; see [opus_perf_roadmap.md](opus_perf_roadmap.md).
-2. A proof of the batching model: about 6 FPS, a slideshow.
-3. Metal VB orphaning, the 630 MB/tick deep-copy fix, 128-bit `GetOpinion` cache and cursor dedup.
-4. Adds A1 chunk-16, A3/A4 memos and the deadline governor.
-5. Adds B3 rigid ship instancing and the A2 target memo.
+### Per run
 
-## 3,200+ small ships against Cetana
+| Run | avg | p50 | 1% low | ms/frame | p95 | p99 | ≥ 60 FPS | Frames |
+|---|---|---|---|---|---|---|---|---|
+| Vanilla 1 | 1.5 | 1.0 | 0.6 | 671.88 | 1445.09 ms | 1565.40 ms | 0.0% | 46 |
+| Vanilla 2 | 1.4 | 1.0 | 0.6 | 693.00 | 1435.37 ms | 1552.51 ms | 0.0% | 45 |
+| Vanilla 3 | 1.5 | 1.0 | 0.7 | 666.50 | 1400.09 ms | 1442.11 ms | 0.0% | 46 |
+| `--play60` 1 | 33.0 | 37.0 | 4.0 | 30.34 | 35.51 ms | 147.19 ms | 4.4% | 989 |
+| `--play60` 2 | 32.4 | 37.9 | 3.7 | 30.84 | 42.22 ms | 169.44 ms | 6.6% | 978 |
+| `--play60` 3 | 30.8 | 35.0 | 4.0 | 32.50 | 40.08 ms | 154.70 ms | 4.7% | 940 |
+| `--play60-max` 1 | 44.0 | 42.8 | 6.0 | 22.75 | 27.48 ms | 85.34 ms | 32.7% | 1344 |
+| `--play60-max` 2 | 43.3 | 42.7 | 5.7 | 23.08 | 28.05 ms | 77.39 ms | 30.7% | 1303 |
+| `--play60-max` 3 | 43.4 | 42.2 | 6.3 | 23.03 | 27.12 ms | 68.32 ms | 31.5% | 1320 |
 
-`hyper_swarm_armada.txt` + `hyper_swarm_clash.txt`, 30 s of live combat. Higher FPS is better. The "× vanilla" column is a ratio of p50 FPS; the last column is the same ratio for average FPS.
+The battle is not a 60 FPS lock: combat ticks still cause long frames (worst 0.5–0.7 s).
 
-| Run | p50 FPS | avg FPS | ms/frame | p50 × vanilla | avg × vanilla |
-|---|---|---|---|---|---|
-| Vanilla (`--probe`) | 1.2 | 1.5 | 648.9 | 1.0× | 1.0× |
-| Phase 3: `--play60` + `ORPHAN_ALL` + `MIN_N=2`, sampled | 10.6 | 8.5 | 117.0 | 8.8× | 5.7× |
-| **Phase 6B: `--play60`**, full 14,851-mesh view | **20.8** | **18.5** | 54.1 | **17.3×** | 12.3× |
-| **Phase 6B: `--play60-max`**, full 14,851-mesh view ⁶ | **27.8** | **24.0** | 41.7 | **23.2×** | 16.0× |
-| **Phase 6B: `--play60-max`** defaults, 9,768-mesh view ⁷ | **43.4** | **37.8** | 26.5 | **36.2×** | 25.2× |
+## How we got here
 
-6. `--particle-cap 60 --trail-thin 8 --sim-share 0.25`, stronger than the preset defaults.
-7. A smaller view than the vanilla run, so its ratios are **not like-for-like**. Render tail 15.1 ms.
+Everything above the last row is a **historical single run** (some sampled, some on a loaded machine, and before the Phase 10F fix). Use it as a diary, not a comparison. Peacetime is `one_year` at Fastest; battle is p50 / avg FPS in the full view.
 
-What changed:
+| Milestone | Peacetime `one_year` | Battle FPS | What landed |
+|---|---|---|---|
+| Vanilla, early measurement | 83.6 s | 1.2 / 1.5 | Starting point |
+| Phase 1 | 51.45 s | – | Mid-tick redraw gate |
+| Phase 1.5 | 46.4 s | – | Outer render pacing (`--turbo`) |
+| Phase 3 | 52.79 s | 10.6 / 8.5 (sampled) | Metal buffer orphaning, deep-copy fix |
+| Phase 6B | 37.96 s | 20.8 / 18.5 (`--play60`), 27.8 / 24.0 (`-max`, stronger settings) | Memos, rigid ship instancing |
+| Phase 8/9 | – | 42.0 / 38.7 (profiling runs) | Animated ship instancing, smooth autosave, Blood hyperlanes, GL to Metal wins |
+| **Phase 10F (3-run medians)** | **35.32 s** | **37.0 / 32.4**, **42.7 / 43.4** (`-max`) | GUI batcher, mid-tick queue fix |
 
-- `glBufferSubData` fell from 72.2% of the main thread (vanilla) to 2.0% (Phase 3).
-- With `--play60`, instancing drew 3.14M ship meshes in 3,009 instanced calls, with visuals lossless.
-- The largest single instanced draw call held 3,630 ships (full-view `--play60-max`).
-- `--play60-max` keeps 100% of ship hulls: the LOD only drops turrets (`max-r=1.35`). It also caps particles, thins trails and gives the simulation a share of each frame.
+## The mid-tick flicker and use-after-free fix
 
-### Remaining ceiling
+Clausewitz renders extra frames in the middle of a sim tick (the "pump"). Each one left its culled queues behind, and the next normal frame appended to them. Meshes and additive particles were drawn twice, stars and storms flickered, and freed particle emitters stayed in the list. The `queue_reset@0x7ac280` patch clears the leftovers.
 
-- About 1.1M draws per 30 s are skinned, animated Cetana Harriers (8,114 triangles each). Instancing skips them (`b3_skip_anim`).
-- Combat simulation costs about 11–14 ms per tick across 13,560 ships in the galaxy.
+| Signal | Before | After | Source |
+|---|---|---|---|
+| `max_recs`, battle, `--play60` | 29,696–29,702 | **14,851** | Benchmark logs |
+| `emitter_guard dropped`, battle, `--play60` | 1,399–3,830 | **0** | Benchmark logs |
+| `emitter_guard dropped`, diagnostic A/B | 2,687 | **0** | Fix verification run |
+| `ping_pong` flicker metric, diagnostic A/B | 0.511 | **0.024** | Fix verification run |
 
-## Verification
+`emitter_guard dropped` was 0 in all 10 patched runs of this report.
+
+## Correctness and shadow checks
+
+A shadow check runs the original code next to the replacement and compares results. These were dedicated runs; the benchmark runs above do not shadow.
 
 | Check | Result |
 |---|---|
 | Integer sqrt, 21M inputs × 3 register forms | 0 mismatches |
 | Sine, 157k inputs against the game's bytes | 0 mismatches |
 | NEON modifier scan, 640k lookups | 0 mismatches |
-| Target memo, live shadow run, 32.7M hits | 0 mismatches |
-| Damage memo, live shadow run, 122.7M hits | 0 mismatches |
-| Instancing on all 3 real GLSL 120 ship shaders | 0 of 1,466 pixels differ |
-| Instancing in the Phase 6B live runs | 0 GL errors, 0 program fallbacks, 0 layout mismatches |
-| `emitter_guard` | removes the particle-queue crash |
+| Target memo, 32.7M hits | 0 mismatches |
+| Damage memo, 122.7M hits | 0 mismatches |
+| Range prefilter, 202.8M | 0 mismatches |
+| Blood hyperlane rows, 16,508 | 0 mismatches |
+| Locator memo, 1.95M | 0 mismatches |
+| Instanced rigid and skinned ship shaders | 0 differing pixels (without `--skin-blend`) |
+| GUI batcher, all 11 real game shader variants | at most 1/255 colour difference |
+| `gl_errors` in every benchmark run | 0 |
 
-The opinion cache is not in this list: it is not bit-identical by design.
+Two things are **not** bit-identical by design:
+
+- The `GetOpinion` cache is scoped to one tick, so the simulation can differ from vanilla (`BS_OPINION_CACHE=0` turns it off).
+- `--skin-blend` (on in the presets) blends one bone matrix for instanced animated ships. Lighting can differ slightly where bones rotate apart (`--no-skin-blend` turns it off).

@@ -1,6 +1,6 @@
 /*
  * W0: Metal GPU profiler and per-frame statistics
- * (docs/opus_gl_metal_deep_dive.md §5). Nothing is swizzled unless
+ * (docs/research/opus_gl_metal_deep_dive.md §5). Nothing is swizzled unless
  * bs_prof_gpu_install() is called (BS_MTL_PROFILE=1). No framework is linked.
  */
 #ifndef BS_MTL_PROF_H

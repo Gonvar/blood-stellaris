@@ -1,68 +1,169 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
+<img src="assets/icon.svg" width="96" height="96" alt="">
 
 # blood stellaris
 
-Performance patches for Stellaris `Corona Borealis v4.6.2 (9281)` on Apple Silicon. A Blood library and a small injected shim raise frame rate and Fastest-speed simulation throughput without modifying any game file.
+**Turning late-game Stellaris on Apple Silicon from a PowerPoint deck into a playable game, with zero edits to your game files on disk.**
 
-## Quick start
+It's year 2450. You have 900 corvettes. Your Mac is drawing them one... at... a... time. This fixes that.
 
-Steam must be running. Use a native arm64 terminal.
+| | Vanilla | With this |
+|---|---|---|
+| One late-game year at Fastest | 84 s | **35 s** |
+| 3,200-ship mega-battle (p50 FPS) | 1 | **37**, or **43** with `--play60-max` |
+
+Medians of 3 runs on an M1 Pro. [All the numbers](docs/benchmark_results.md).
+
+## 2-minute quick start
+
+(Two minutes if you already have the tools. Installing them is on top.)
+
+### You need
+
+- A Mac with Apple Silicon (M1 or newer, `arm64`), macOS 15+ for the Blood toolchain
+- Steam, running
+- Stellaris **Corona Borealis v4.6.2 (9281)**, exactly that version
+- Xcode Command Line Tools: `xcode-select --install`
+- [Blood](https://github.com/anomalyco/blood) `0.0.26`: `curl -fsSL https://blood-lang.org/install.sh | sh`
+
+### Build it (once)
 
 ```bash
-./scripts/launch_blood_stellaris.sh --play60       # everyday Fastest-speed play
-./scripts/launch_blood_stellaris.sh --play60-max   # 3,200-ship mega-battles
+git clone https://github.com/Gonvar/blood-stellaris
+cd blood-stellaris
+
+mkdir -p build
+(cd blood-core && ~/.blood/toolchains/v0.0.26/blood build --release --emit cdylib \
+    -o ../build/libblood_stellaris.dylib --emit-header ../build/blood_stellaris.h)
+make -C shim
 ```
 
-| Preset | What it does |
-|---|---|
-| `--play60` | 100% lossless visuals, aimed at 60 FPS at Fastest speed. The opinion cache makes the simulation **not bit-identical** to vanilla (`BS_OPINION_CACHE=0` turns it off). |
-| `--play60-max` | Adds turret-only mesh LOD, a particle cap, trail thinning and a simulation share. Fewer effects and turrets; 100% of ship hulls stay visible. |
+### Dry run (nothing launches)
 
-- Opt out of ship instancing with `--no-mesh-instance`.
-- Check that the patches match your binary, without starting the game: add `--check`.
-- `--help` lists every flag. The log is `/tmp/blood_stellaris.log`.
+```bash
+./scripts/launch_blood_stellaris.sh --play60 --check
+```
 
-## Architecture
+This checks that the patches match your copy of the game, then exits.
 
-- **`blood-core/`**: Blood `0.0.26` cdylib (`bs_*` symbols) for render pacing, the tick governor, fast math and hyperlane paths.
-- **`shim/`**: macOS arm64 library loaded with `DYLD_INSERT_LIBRARIES`. It loads the Blood library and patches the game in memory.
-- **Patches**: each site is checked against expected bytes or hashes and refused on mismatch. `--play60-max --check` installs 34 (2 hooks, 19 perf, 6 play, 5 GL, 2 mesh); `--play60` installs 31. `-[NSCursor set]` dedup is added at the first frame.
+### Play
 
-## Benchmarks
+```bash
+./scripts/launch_blood_stellaris.sh --play60       # start here!
+```
 
-Apple M1 Pro, macOS 27.2.1. Single live runs, not medians. Full table and caveats: [docs/benchmark_results.md](docs/benchmark_results.md).
+**`--play60`**: looks like vanilla. 60+ average FPS in late game at Fastest, ~37 p50 FPS in 3,200-ship battles, and no more autosave freezes.
 
-| Scenario | Vanilla | `--play60` | `--play60-max` |
+```bash
+./scripts/launch_blood_stellaris.sh --play60-max   # the apocalypse button
+```
+
+**`--play60-max`**: for 3,000+ ship crisis armadas. Every ship hull stays visible; tiny sub-pixel turrets get hidden, the spark swarms and trails get thinned (steadily, no flicker), and small distant ships animate at half rate. Mega-battles go to ~43 average FPS, with ~31% of frames at 60 or better.
+
+Optional extras:
+
+- `--vblank-pace`: locks frames to your ProMotion or external display's refresh. Cuts judder frames nearly in half, at the cost of some average FPS (63.6 → 54.8 in our one run).
+- `--vanilla`: plain untouched Stellaris, for when you miss the slideshow.
+
+Steam library somewhere unusual? Set `STELLARIS_DIR` to your Stellaris folder. Run from a native terminal, not under Rosetta. The log is at `/tmp/blood_stellaris.log`.
+
+## Numbers
+
+Apple M1 Pro, macOS 27.2.1, commit `7d15767`, no profiler attached, medians of 3 alternating runs.
+
+**Peacetime late game, one year at Fastest**
+
+| | Vanilla | `--play60` | `--play60 --vblank-pace` (n=1) |
 |---|---|---|---|
-| `one_year`, peacetime, Fastest | 83.6 s (automated) | **37.96 s**, 62.1 FPS p50 | not measured |
-| 3,200+ ship battle, full view (p50 FPS) | 1.2 | 20.8 | 27.8 (stronger settings) |
-| 3,200+ ship battle, 9,768-mesh view (p50 FPS) | not measured | not measured | 43.4 |
+| Time | 84.42 s (83.56–85.42) | **35.32 s** (35.14–39.11), 2.39× faster | 34.94 s, 2.42× |
+| avg FPS | 31.6 | **63.6** | 54.8 |
+| p50 FPS | 39.9 | **58.4** | 54.0 |
+| 1% low FPS | 14.8 | **32.2** | 28.5 |
+| p99 frame | 58.75 ms | **25.53 ms** | 28.35 ms |
+| Frames > 50 ms | 493 | **1** | 1 |
 
-## Build and test
+**3,200+ small ships vs Cetana, 30 s of live combat, same full view**
+
+| | Vanilla | `--play60` | `--play60-max` |
+|---|---|---|---|
+| avg FPS | 1.5 (1.4–1.5) | **32.4** (30.8–33.0) | **43.4** (43.3–44.0) |
+| p50 FPS | 1.0 | **37.0** (35.0–37.9) | **42.7** (42.2–42.8) |
+| 1% low FPS | 0.6 | **4.0** | **6.0** |
+| Average frame | 671.9 ms | 30.8 ms | 23.0 ms |
+| p99 frame | 1,552.5 ms | 154.7 ms | 77.4 ms |
+| Frames ≥ 60 FPS | 0.0% | 4.7% | **31.5%** |
+
+## "Wait... how much of this is actually Blood?"
+
+Honest answer: not most of it.
+
+This started as a late-night science project called *"what if we port Stellaris to Blood?"* Nobody ported Stellaris to Blood. Instead it turned into fixing 15 years of Clausewitz engine quirks, plus Apple's deprecated OpenGL 2.1 → Metal compatibility wrapper.
+
+**Roughly 95% of the raw speedup** (our estimate) is C, ARM64 asm and GLSL 120 in `shim/`:
+
+- Orphaning Metal vertex buffers: `glBufferSubData` went from 72% of the main thread to 2%.
+- Live ship instancing, rigid and animated: 7.7 million ship draws became about 11,000 calls, with up to 2,676–3,630 ships in a single one.
+- A GUI uber-batcher with 16 textures: 1,500–2,000 floating fleet-plate draws per frame became about 250.
+- Deleting a 630 MB-per-tick copy of fleet targets that nobody needed.
+- A real Clausewitz bug: mid-tick frames piled up in the draw queues, so meshes and star and storm particles were drawn **twice**, with pointers to freed memory left lying around.
+- Ships updated in chunks of 16, P-core priority, lock-free worker wake-up.
+- ARM64 `fsqrt`, NEON and a faster `sin`; caches for targeting, damage, country and opinion checks.
+- Rendering that keeps going during autosaves, and frame pacing that knows daily and monthly ticks are expensive.
+
+**Blood** (`blood-core/`, `libblood_stellaris.dylib`) is the memory-safe brain:
+
+- The render pacer, both mid-tick and in the main loop.
+- The 60 FPS governor that decides how many sim ticks fit before the next frame.
+- The hyperlane hop solver (`bs_graph_all_from`, single source over a compact graph). It runs live in your game: about 31,000 answers per game year in our runs, no traps, and 16,508 rows checked against the game with no mismatches. It cuts path-search miss time about 3.2× and takes the 40–58 ms monthly AI stutter off the menu.
+
+## Handy flags
+
+| Flag | In plain English |
+|---|---|
+| `--play60` | The everyday preset |
+| `--play60-max` | Huge battles: more FPS, fewer effects |
+| `--vblank-pace` | Even frame rhythm on your display (add to a preset) |
+| `--no-gui-batch` | Turn off the GUI batcher if the interface looks odd |
+| `--no-mesh-instance` | Turn off ship instancing if ships look odd |
+| `--no-skin-blend` | Exact vanilla animation lighting on instanced ships |
+| `--vanilla` | No patches at all |
+| `--check` | Verify the patches against your game, don't launch |
+| `--help` | Everything else |
+
+Strict simulation parity: `BS_OPINION_CACHE=0 ./scripts/launch_blood_stellaris.sh --play60`
+
+## Read this before you blame the Unbidden
+
+- **Single-player only.** The opinion cache (scoped to one tick) means the simulation is not bit-identical to vanilla. Use `BS_OPINION_CACHE=0` for strict parity on that, and don't use this in multiplayer.
+- **Locked to v4.6.2 (9281) arm64.** Each patch checks the target code first (a 64-bit FNV-1a function hash or the exact expected bytes) and skips itself on a mismatch. After a game update you mostly just get vanilla speed back.
+- **Your game stays untouched.** Everything is injected in memory with `DYLD_INSERT_LIBRARIES`; the Stellaris `.app` on disk is never modified.
+- **Lossless-ish.** `--play60` looks like vanilla, but animated-ship lighting can differ a hair (see `--no-skin-blend`).
+- It's a hobby hack on someone else's engine. Keep backups of saves you care about.
+
+## Repo map
+
+| Path | What |
+|---|---|
+| `blood-core/` | Blood `0.0.26` library: pacer, governor, hyperlane solver, fast math |
+| `shim/` | The injected library and all the game patches, with tests |
+| `scripts/` | Launcher, auto-benchmark and battle setup scripts |
+| `docs/` | [Benchmark results](docs/benchmark_results.md), [mega-battle setup](docs/hyper_armada_bench.md), [Cetana benchmark](docs/cetana_benchmark.md) |
+| `docs/research/` | [Reverse engineering notes and plans](docs/research/README.md) |
+
+## Testing
 
 ```bash
 cd blood-core
-blood check && blood lint && blood test --release
-blood build --release --emit cdylib \
-    -o ../build/libblood_stellaris.dylib --emit-header ../build/blood_stellaris.h
+~/.blood/toolchains/v0.0.26/blood check
+~/.blood/toolchains/v0.0.26/blood lint
+~/.blood/toolchains/v0.0.26/blood test --release
 cd ..
-make -C shim        # build/libstellaris_hook.dylib (the launcher does this itself)
 make -C shim test
+./scripts/launch_blood_stellaris.sh --play60 --check
+./scripts/launch_blood_stellaris.sh --play60-max --check
 ```
 
-The launcher does not build the Blood library; run `blood build` once first.
+## License
 
-## Docs
-
-- [Benchmark results](docs/benchmark_results.md)
-- [Performance roadmap](docs/opus_perf_roadmap.md)
-- [60 FPS armada plan](docs/opus_60fps_armada_plan.md)
-- [OpenGL 60 FPS plan](docs/astra_opengl_60fps_plan.md)
-- [Combat simulation reverse engineering](docs/re_armada_combat_sim.md)
-- [Render loop reverse engineering](docs/re_60fps_render.md)
-- [OpenGL-over-Metal layer](docs/re_opengl_metal_layer.md)
-- [Hyper swarm benchmark setup](docs/hyper_armada_bench.md)
-
-The patches are tied to one game build (UUID `7187791D-5227-3B7C-A4D1-E39760ED1DA2`). After a game update they are refused and the game runs unpatched.
+[MIT](LICENSE). Unofficial fan project, not affiliated with or endorsed by Paradox Interactive. Stellaris is theirs.
 
 Created in [T3 Code](https://t3.codes).

@@ -1,6 +1,6 @@
 /*
  * G1: GUI draw recorder and 16-texture uber shader for Stellaris v4.6.2 arm64
- * (docs/opus_phase10_battle_cpu.md §3).
+ * (docs/research/opus_phase10_battle_cpu.md §3).
  *
  * While gl_opt's bracket around +0x287d1bc runs on the main thread, the engine's
  * 92-entry device table points at this module: program, vertex buffer, texture,
