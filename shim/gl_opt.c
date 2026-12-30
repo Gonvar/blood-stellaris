@@ -2,6 +2,7 @@
  * Phase 3: see gl_opt.h and docs/re_60fps_render.md. Offsets are from the image
  * base of Stellaris v4.6.2 arm64.
  */
+#include <mach/mach.h>
 #include <dlfcn.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -412,6 +413,8 @@ static struct {
     uint32_t cap, trail_k;
     bool half, half_live, seen_frame, thinning, heavy;
     uint32_t batches, trails;       /* this frame */
+    bool by_type;                   /* the queue is thinned: no tail cutoff */
+    uint8_t stride_log2[6][32768];  /* per queue and particle type */
     double frame_ema;
     uint64_t last_present;
     struct { void *system; double carry; bool skip; } sys[SYSTEMS];
@@ -467,13 +470,18 @@ void bs_particle_flush(void *ctx, void *a, void *b) {
     bs_gl_flush_orig(ctx, a, b);
 }
 
-/* Without a present to reset the count the cap would stick, hence seen_frame. */
+/* Cutting the tail of a frame drops whatever is queued last, star lights
+ * included, and they blink. So this is only the fallback for when the queue is
+ * not thinned by type (emitter_guard off or refused). Without a present to reset
+ * the count the cap would stick, hence seen_frame. */
 void bs_particle_append(const void *records, int count) {
-    if (FX.cap && FX.seen_frame && FX.batches >= FX.cap) {
-        FX.st.emitters_dropped++;
-        return;
+    if (!FX.by_type) {
+        if (FX.cap && FX.seen_frame && FX.batches >= FX.cap) {
+            FX.st.emitters_dropped++;
+            return;
+        }
+        FX.st.emitters_kept++;
     }
-    FX.st.emitters_kept++;
     bs_gl_append_orig(records, count);
 }
 
@@ -534,6 +542,7 @@ void bs_particle_update(void *system, const void *eye, const void *dir, double d
 #define EMIT_INSTANCE 0x70
 
 static struct { bool live; uint64_t frames, dropped; const uint8_t *base; } E;
+_Static_assert(sizeof FX.stride_log2 / sizeof FX.stride_log2[0] == EMIT_QUEUES, "queues");
 
 static bool heap_pointer(uintptr_t p) {
     return p >= 0x100000000ull && p < 0x800000000000ull && !(p & 7);
@@ -551,6 +560,46 @@ static bool live_emitter(uintptr_t e, uintptr_t vtable) {
     return !inst || (heap_pointer(inst) && heap_pointer(word_at(inst)));
 }
 
+/* The first three distinct rejects, to check in the log that they are garbage
+ * and not, say, an emitter subclass with its own vtable. */
+static void log_reject(uintptr_t e, const uint8_t *base) {
+    static uintptr_t seen[3];
+    static unsigned n;
+    if (n == 3) return;
+    for (unsigned i = 0; i < n; i++)
+        if (seen[i] == e) return;
+    seen[n++] = e;
+    uintptr_t word[2] = { 0, 0 };     /* vtable, instance: e may point anywhere */
+    for (unsigned i = 0; i < 2; i++) {
+        vm_size_t got = 0;
+        vm_read_overwrite(mach_task_self(), e + i * EMIT_INSTANCE, sizeof word[i],
+                          (vm_address_t)&word[i], &got);
+    }
+    say("emitter_guard: reject e=0x%llx vtable=0x%llx (image%+lld) inst=0x%llx",
+        (unsigned long long)e, (unsigned long long)word[0],
+        (long long)(word[0] - (uintptr_t)base), (unsigned long long)word[1]);
+}
+
+/* Under a cap, thin each particle type on its own: a type with few emitters
+ * (coronas, star and planet lights) stays whole and a swarm keeps about `keep`.
+ * An emitter is kept by its address hash against a power-of-two stride, so the
+ * choice holds between frames and a larger stride keeps a subset of a smaller
+ * one. The stride only moves when n leaves (keep*s/2, keep*s*3/2], so a count
+ * hovering at a boundary does not blink. */
+static int32_t thin_type(uintptr_t *list, int32_t n, uint8_t *stride_log2) {
+    const uint32_t keep = FX.cap >= 120 ? 12 : FX.cap >= 40 ? FX.cap / 10 : 4;
+    unsigned s = *stride_log2;
+    while (s < 6 && 2u * (uint32_t)n > 3u * (keep << s)) s++;
+    while (s > 0 && 2u * (uint32_t)n <= (keep << s)) s--;
+    *stride_log2 = (uint8_t)s;
+    if (!s) return n;
+    int32_t kept = 0;
+    for (int32_t k = 0; k < n; k++)
+        if (!(((((uint64_t)list[k] >> 4) * 0x9E3779B97F4A7C15ull) >> 32) & ((1u << s) - 1)))
+            list[kept++] = list[k];
+    return kept ? kept : 1;           /* no type vanishes: list[0] is untouched */
+}
+
 uint32_t bs_emitter_sanitize(const uint8_t *base, uint32_t queue) {
     if (queue >= EMIT_QUEUES) return 0;
     const uint8_t *used = base + EMIT_USED_OFFSET + queue * 0x18;
@@ -561,6 +610,7 @@ uint32_t bs_emitter_sanitize(const uint8_t *base, uint32_t queue) {
     memcpy(&n_used, used + 0x14, sizeof n_used);
     if (!index || !entries || n_used < 0 || n_used > 32767) return 0;
     uint32_t dropped = 0;
+    if (FX.cap) FX.by_type = true;
     for (int32_t i = 0; i < n_used; i++) {
         int16_t t;
         memcpy(&t, (const void *)(index + 2u * (unsigned)i), sizeof t);
@@ -574,10 +624,16 @@ uint32_t bs_emitter_sanitize(const uint8_t *base, uint32_t queue) {
         for (int32_t k = 0; k < n; k++)
             if (live_emitter(list[k], (uintptr_t)base + EMIT_VTABLE_OFFSET))
                 list[kept++] = list[k];
-        if (kept != n) {
-            memcpy(entry + 0x1c, &kept, sizeof kept);
-            dropped += (uint32_t)(n - kept);
+            else
+                log_reject(list[k], base);
+        dropped += (uint32_t)(n - kept);
+        if (FX.cap && kept) {
+            const int32_t live = kept;
+            kept = thin_type(list, live, &FX.stride_log2[queue][t]);
+            FX.st.emitters_kept += (uint64_t)kept;
+            FX.st.emitters_dropped += (uint64_t)(live - kept);
         }
+        if (kept != n) memcpy(entry + 0x1c, &kept, sizeof kept);
     }
     return dropped;
 }
@@ -1223,7 +1279,9 @@ void bs_gl_setup(const bs_image_info *img, bs_gl_log_fn log) {
     if (S.lod) install_lod(img);
     install_fx(img);
     install_phase9(img);
-    if (on("BS_EMITTER_GUARD")) {
+    /* A cap thins through this hook, so it comes along unless set to 0. */
+    const char *guard_env = getenv("BS_EMITTER_GUARD");
+    if (guard_env && *guard_env ? on("BS_EMITTER_GUARD") : FX.cap != 0) {
         static bs_hook guard;
         E.base = img->base;
         E.live = entry_patch(img, &guard, "emitter_guard", EMIT_DRAW_OFFSET,
@@ -1278,8 +1336,8 @@ void bs_gl_log_stats(const char *why) {
         say("gl_opt(%s) adaptive_lod level=%d steps_down=%llu steps_up=%llu", why,
             L.level, (unsigned long long)L.steps_down, (unsigned long long)L.steps_up);
     if (FX.cap)
-        say("particle_cap(%s) cap=%u batches_drawn=%llu emitters_kept=%llu "
-            "emitters_dropped=%llu", why, FX.cap,
+        say("particle_cap(%s) cap=%u mode=%s batches_drawn=%llu emitters_kept=%llu "
+            "emitters_dropped=%llu", why, FX.cap, FX.by_type ? "per_type" : "tail_cut",
             (unsigned long long)FX.st.batches_drawn,
             (unsigned long long)FX.st.emitters_kept,
             (unsigned long long)FX.st.emitters_dropped);

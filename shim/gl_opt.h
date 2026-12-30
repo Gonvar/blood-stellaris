@@ -100,7 +100,9 @@ void bs_fx_get_stats(bs_fx_stats *out);
 /* ---- particle draw queue guard ------------------------------------------- */
 
 /* Drop entries of draw queue `queue` whose vtable is not the emitter's or whose
- * instance pointer is implausible. Returns how many; `base` is the image. */
+ * instance pointer is implausible. Returns how many; `base` is the image.
+ * With a particle cap (bs_fx_config) it then thins each particle type, which
+ * the return value does not count, and the append cutoff stays off. */
 uint32_t bs_emitter_sanitize(const uint8_t *base, uint32_t queue);
 
 /* ---- light texture rotation, glyph PBO, back buffer, frame stats --------- */

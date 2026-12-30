@@ -1625,8 +1625,112 @@ static void test_small(void) {
     printf("cbz prologue relocation: ok\n");
 }
 
+/* ---- per-type particle thinning ------------------------------------------ */
+
+#define SPARKS 400
+static uintptr_t fx_emitter[6 + SPARKS][16], corona_list[6], spark_list[SPARKS];
+static uint8_t fx_entries[2 * 0x20];
+static int fx_appends;
+static void fx_append(const void *r, int n) { (void)r; (void)n; fx_appends++; }
+static void fx_flush(void *c, void *a, void *b) { (void)c; (void)a; (void)b; }
+
+/* Queue both types as the engine does each frame, sanitize, and mark which
+ * sparks are left. Returns the number of dead emitters dropped. */
+static uint32_t fx_frame(const uint8_t *base, int32_t sparks, int *coronas,
+                         bool kept[SPARKS], int *n_kept) {
+    for (int i = 0; i < 6; i++) corona_list[i] = (uintptr_t)fx_emitter[i];
+    for (int i = 0; i < sparks; i++) spark_list[i] = (uintptr_t)fx_emitter[6 + i];
+    const int32_t six = 6;
+    memcpy(fx_entries + 0x1c, &six, 4);
+    memcpy(fx_entries + 0x20 + 0x1c, &sparks, 4);
+    const uint32_t dead = bs_emitter_sanitize(base, 0);
+    int32_t a, b;
+    memcpy(&a, fx_entries + 0x1c, 4);
+    memcpy(&b, fx_entries + 0x20 + 0x1c, 4);
+    *coronas = a;
+    *n_kept = b;
+    memset(kept, 0, SPARKS * sizeof *kept);
+    for (int i = 0; i < b; i++)
+        kept[(spark_list[i] - (uintptr_t)fx_emitter[6]) / sizeof fx_emitter[0]] = true;
+    return dead;
+}
+
+static void test_particle_thinning(void) {
+    uint8_t *base = calloc(1, 0x35c7000);
+    CHECK(base != NULL);
+    static int16_t index[2] = { 0, 1 };
+    for (int i = 0; i < 6 + SPARKS; i++) fx_emitter[i][0] = (uintptr_t)base + 0x356aa68;
+    fx_emitter[1][0] = 0x1234;                  /* a corona freed and reused */
+    fx_emitter[4][0x70 / 8] = 0x293874;         /* one with a garbage instance */
+    fx_emitter[6 + 7][0] = 0x1234;              /* and a dead spark */
+    const uintptr_t a = (uintptr_t)corona_list, b = (uintptr_t)spark_list,
+                    entries = (uintptr_t)fx_entries, at = (uintptr_t)index;
+    memcpy(fx_entries + 0x10, &a, 8);
+    memcpy(fx_entries + 0x20 + 0x10, &b, 8);
+    const int32_t two = 2;
+    memcpy(base + 0x35c6b70 + 8, &at, 8);
+    memcpy(base + 0x35c6b70 + 0x14, &two, 4);
+    memcpy(base + 0x35c6ac8 + 8, &entries, 8);
+
+    bs_fx_config(base, 120, 0, false);
+    int coronas, n200, n400, n;
+    bool k200[SPARKS], k400[SPARKS], now[SPARKS];
+    CHECK(fx_frame(base, 200, &coronas, k200, &n200) == 3);
+    CHECK(coronas == 4 && corona_list[0] == (uintptr_t)fx_emitter[0] &&
+          corona_list[1] == (uintptr_t)fx_emitter[2] &&
+          corona_list[2] == (uintptr_t)fx_emitter[3] &&
+          corona_list[3] == (uintptr_t)fx_emitter[5]);
+    CHECK(n200 >= 3 && n200 <= 32 && !k200[7]);
+    for (int f = 0; f < 3; f++) {
+        fx_frame(base, 200, &coronas, now, &n);
+        CHECK(coronas == 4 && n == n200 && !memcmp(now, k200, sizeof now));
+    }
+    fx_frame(base, SPARKS, &coronas, k400, &n400);
+    CHECK(coronas == 4 && n400 >= 3 && n400 <= 32 && !k400[7]);
+    for (int i = 0; i < 200; i++) CHECK(!k400[i] || k200[i]);     /* nested */
+    fx_frame(base, SPARKS, &coronas, now, &n);
+    CHECK(n == n400 && !memcmp(now, k400, sizeof now));
+
+    bs_fx_stats st;
+    bs_fx_get_stats(&st);
+    CHECK(st.emitters_kept == 6u * 4 + 4u * (unsigned)n200 + 2u * (unsigned)n400);
+    CHECK(st.emitters_kept + st.emitters_dropped == 6u * 4 + 4u * 199 + 2u * 399);
+
+    /* A count hovering where the stride changes does not blink. */
+    bs_fx_config(base, 120, 0, false);
+    fx_frame(base, 290, &coronas, k200, &n200);                  /* 289 live */
+    for (int f = 0; f < 6; f++) {
+        fx_frame(base, f & 1 ? 290 : 288, &coronas, now, &n);
+        for (int i = 0; i < 286; i++) CHECK(now[i] == k200[i]);
+    }
+    fx_frame(base, 9, &coronas, now, &n);
+    CHECK(n == 8);                              /* small again: whole */
+
+    /* Once the queue is thinned, the batch count no longer cuts appends. */
+    static uint8_t bucket[0x18];
+    const int32_t bytes = 64, one = 1;
+    const uintptr_t buckets = (uintptr_t)bucket;
+    memcpy(bucket + 8, &bytes, 4);
+    memcpy(base + 0x35c6c20, &buckets, 8);
+    memcpy(base + 0x35c6c2c, &one, 4);
+    bs_gl_append_orig = fx_append;
+    bs_gl_flush_orig = fx_flush;
+    bs_fx_config(base, 1, 0, false);
+    bs_fx_frame(10);
+    bs_particle_flush(NULL, NULL, NULL);
+    bs_particle_append(NULL, 1);
+    CHECK(fx_appends == 0);                     /* no guard: the old cutoff */
+    fx_frame(base, 9, &coronas, now, &n);
+    bs_particle_append(NULL, 1);
+    CHECK(fx_appends == 1);
+    bs_fx_config(NULL, 0, 0, false);
+    free(base);
+    printf("particle thinning: kept 4/4 coronas, %d/199 and %d/399 sparks\n", n200, n400);
+}
+
 int main(void) {
     test_small();
+    test_particle_thinning();
     const CGLPixelFormatAttribute attrs[] = { kCGLPFAAccelerated, kCGLPFAColorSize,
                                               (CGLPixelFormatAttribute)24,
                                               (CGLPixelFormatAttribute)0 };

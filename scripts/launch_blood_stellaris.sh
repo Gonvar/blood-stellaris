@@ -96,8 +96,10 @@ usage: launch_blood_stellaris.sh [--vanilla|--probe|--active|--turbo] [--hz N]
               --particle-cap 120 --trail-thin 4 --sim-share 0.30
               --ship-half-rate
               (most FPS in big battles; fewer effects and turrets)
-  --particle-cap N after N particle batches in a frame, add no more emitters
-                   (0 = off; BS_PARTICLE_CAP)
+  --particle-cap N thin crowded particle types, keeping about min(12, max(4,
+                   N/10)) emitters of each; small types stay whole (0 = off;
+                   BS_PARTICLE_CAP). Turns BS_EMITTER_GUARD on; with it set to
+                   0, instead add no emitters after N batches (flickers)
   --trail-thin K   with over 100 trails, draw 1 in K (0 = off; BS_TRAIL_THIN)
   --half-rate-fx   over 16 ms per frame, simulate particles every other frame
                    with the full time step (BS_HALF_RATE_FX=1; opt-in: particles
@@ -393,6 +395,8 @@ texrot="${o_texrot:-$texrot}" glyph="${o_glyph:-$glyph}"
 bbmsaa="${o_bbmsaa:-$bbmsaa}" skinblend="${o_skinblend:-$skinblend}"
 pcap="${o_pcap:-$pcap}" tthin="${o_tthin:-$tthin}" share="${o_share:-$share}"
 [[ "$pcap" =~ ^[0-9]{1,6}$ ]] || { echo "--particle-cap must be a count (0 = off)" >&2; exit 2; }
+# The cap thins through the emitter guard; without it, it cuts and flickers.
+[ -n "${BS_EMITTER_GUARD:-}" ] || [ "$pcap" -eq 0 ] || eguard=1
 [[ "$tthin" =~ ^[0-9]{1,4}$ ]] || { echo "--trail-thin must be 0-1000" >&2; exit 2; }
 for f in "$lodpx" "$lodratio" "$lodmaxr"; do
     [ -z "$f" ] || [[ "$f" =~ ^([0-9]+(\.[0-9]*)?|\.[0-9]+)$ ]] ||
